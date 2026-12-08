@@ -240,3 +240,18 @@ test('deactivated user is locked out completely', async () => {
   await assertFails(getDocs(collection(db, 'domains')));
   await assertFails(audited('gone', 'intake', 'intake/g1', { title: 'x', details: '', source: '', domainId: 'd1a', status: 'new', createdBy: 'gone', created: serverTimestamp(), decisionNote: '', taskId: null, ...pf('d1a') }, 'set'));
 });
+
+// ---------- replace account (forgotten password) ----------
+test('super-admin replaces an account: new user, open tasks moved, old one deactivated', async () => {
+  await assertSucceeds(audited('admin', 'user', 'users/sol1b', { username: 'sol1b', name: 'sol1', role: 'soldier', active: true, domainIds: ['d1a'], created: serverTimestamp() }, 'set'));
+  const db = as('admin'), b = writeBatch(db);
+  const a1 = auditOf(db, b, 'admin', 'task', 't1');
+  b.update(doc(db, 'tasks/t1'), { assigneeId: 'sol1b', updated: serverTimestamp(), lastAudit: a1 });
+  const a2 = auditOf(db, b, 'admin', 'user', 'sol1');
+  b.update(doc(db, 'users/sol1'), { active: false, lastAudit: a2 });
+  await assertSucceeds(b.commit());
+});
+test('a manager cannot replace accounts', async () => {
+  await assertFails(audited('mgr', 'user', 'users/x9', { username: 'x9', name: 'x', role: 'soldier', active: true, domainIds: ['d1a'], created: serverTimestamp() }, 'set'));
+  await assertFails(audited('mgr', 'user', 'users/sol1', { active: false }));
+});

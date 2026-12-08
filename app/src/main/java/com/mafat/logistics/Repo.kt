@@ -194,6 +194,24 @@ object Repo {
         b.commit().await()
     }
 
+    /**
+     * "Replace account" for a forgotten password: new sign-in account with a temporary password,
+     * same name/role/domains, open tasks moved to it, old account deactivated. Nothing is deleted.
+     */
+    suspend fun replaceAccount(ctx: Context, old: User, newUsername: String, tempPassword: String, openTasks: List<Task>) {
+        createUser(ctx, newUsername, old.name, tempPassword, old.role, old.domainIds)
+        val newId = db.collection("users").whereEqualTo("username", newUsername.trim().lowercase()).get().await()
+            .documents.firstOrNull()?.id ?: throw AppError("החשבון החדש לא נמצא")
+        val b = db.batch()
+        for (t in openTasks) {
+            val a = newAudit(b, "task.update", "task", t.id, mapOf("assignee_id" to old.id), mapOf("assignee_id" to newId, "reason" to "account replaced"))
+            b.update(db.collection("tasks").document(t.id), mapOf("assigneeId" to newId, "updated" to FieldValue.serverTimestamp(), "lastAudit" to a))
+        }
+        val a = newAudit(b, "user.replace", "user", old.id, mapOf("active" to true), mapOf("active" to false, "replaced_by" to newId))
+        b.update(db.collection("users").document(old.id), mapOf("active" to false, "lastAudit" to a))
+        b.commit().await()
+    }
+
     suspend fun updateUser(u: User, changes: Map<String, Any?>) {
         val b = db.batch()
         val a = newAudit(b, "user.update", "user", u.id, mapOf("role" to u.role, "active" to u.active, "domains" to u.domainIds), changes)

@@ -199,7 +199,7 @@ fun actionName(a: String) = mapOf(
     "task.create" to "יצירת משימה", "task.status" to "שינוי סטטוס", "task.update" to "עריכת משימה",
     "intake.create" to "בקשה חדשה", "intake.approve" to "אישור בקשה", "intake.reject" to "דחיית בקשה",
     "user.create" to "יצירת משתמש", "user.update" to "עדכון משתמש", "domain.create" to "יצירת תחום",
-    "domain.update" to "עדכון תחום", "login" to "כניסה", "logout" to "יציאה", "password.change" to "החלפת סיסמה",
+    "domain.update" to "עדכון תחום", "user.replace" to "החלפת חשבון", "login" to "כניסה", "logout" to "יציאה", "password.change" to "החלפת סיסמה",
 )[a] ?: a
 
 @Composable
@@ -457,6 +457,7 @@ fun UsersAdmin(st: St) {
     val doms = st.doms.filter { !it.hidden }.sortedBy { st.dn(it.id) }
     var dom by remember { mutableStateOf<String?>(doms.firstOrNull()?.id) }
     var edit by remember { mutableStateOf<User?>(null) }
+    var replace by remember { mutableStateOf<User?>(null) }
     Card {
         H2("משתמש חדש")
         Field("שם מלא", name, { name = it })
@@ -482,11 +483,40 @@ fun UsersAdmin(st: St) {
             Muted(u.username + " · " + (L.ROLES[u.role] ?: u.role) + (u.domainIds.joinToString(", ") { st.dn(it) }.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""))
             if (u.id != st.me?.id) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 DarkButton("עריכה") { edit = u }
+                if (u.active) DarkButton("החלפת חשבון") { replace = u }
                 DarkButton(if (u.active) "השבתה" else "הפעלה", color = if (u.active) C.er else C.ok) {
                     scope.act(ctx, st, if (u.active) "המשתמש הושבת" else "המשתמש הופעל") { Repo.updateUser(u, mapOf("active" to !u.active)) }
                 }
             }
         }
+    }
+    replace?.let { u ->
+        var nu by remember(u.id) { mutableStateOf(u.username + "2") }
+        var np by remember(u.id) { mutableStateOf("") }
+        val open = st.tasks.filter { it.assigneeId == u.id && it.open }
+        AlertDialog(
+            onDismissRequest = { replace = null }, containerColor = C.card,
+            title = { Text("החלפת חשבון: " + u.name, color = C.gl) },
+            text = {
+                Column {
+                    Muted("למי ששכח סיסמה. נפתח חשבון חדש עם אותו שם, תפקיד ותחומים, ${open.size} משימות פתוחות עוברות אליו, והחשבון הישן מושבת. שום דבר לא נמחק.", 13)
+                    Field("שם משתמש חדש", nu, { nu = it })
+                    PasswordField("סיסמה זמנית (10 תווים לפחות)", np) { np = it }
+                    Muted("אחרי הכניסה הראשונה, החייל מחליף את הסיסמה במסך ההגדרות.", 12)
+                }
+            },
+            confirmButton = {
+                TextButton({
+                    when {
+                        !Repo.validUsername(nu) -> toast(ctx, "שם משתמש: 3 עד 32 תווים, אותיות באנגלית, ספרות, נקודה או מקף")
+                        st.users.any { it.username == nu.trim().lowercase() } -> toast(ctx, "שם המשתמש כבר קיים")
+                        np.length < 10 -> toast(ctx, "הסיסמה קצרה מ־10 תווים")
+                        else -> { replace = null; scope.act(ctx, st, "החשבון הוחלף. שם המשתמש החדש: " + nu.trim().lowercase()) { Repo.replaceAccount(ctx, u, nu, np, open) } }
+                    }
+                }) { Text("החלפה") }
+            },
+            dismissButton = { TextButton({ replace = null }) { Text("ביטול") } },
+        )
     }
     edit?.let { u ->
         var r by remember(u.id) { mutableStateOf(u.role) }

@@ -31,7 +31,7 @@ const NEED_NOTE = ['returned', 'rejected', 'cancelled'];
 const ACT = {
   'task.create': 'יצירת משימה', 'task.status': 'שינוי סטטוס', 'task.update': 'עריכת משימה', 'intake.create': 'בקשה חדשה',
   'intake.approve': 'אישור בקשה', 'intake.reject': 'דחיית בקשה', 'user.create': 'יצירת משתמש', 'user.update': 'עדכון משתמש',
-  'domain.create': 'יצירת תחום', 'domain.update': 'עדכון תחום', login: 'כניסה', logout: 'יציאה', 'password.change': 'החלפת סיסמה',
+  'domain.create': 'יצירת תחום', 'domain.update': 'עדכון תחום', 'user.replace': 'החלפת חשבון', login: 'כניסה', logout: 'יציאה', 'password.change': 'החלפת סיסמה',
 };
 const DOW = ['יום ראשון', 'יום שני', 'יום שלישי', 'יום רביעי', 'יום חמישי', 'יום שישי', 'שבת'];
 
@@ -213,6 +213,20 @@ const R = {
     } finally { await deleteApp(second); }
     const b = writeBatch(db), a = audit(b, 'user.create', 'user', id, null, { username: u, role, domains: domainIds });
     b.set(doc(db, 'users', id), { username: u.trim().toLowerCase(), name: name.trim(), role, active: true, domainIds, created: serverTimestamp(), lastAudit: a });
+    await b.commit();
+  },
+  // Forgotten password: new account, same name/role/domains, open tasks moved, old account deactivated.
+  async replaceAccount(old, nu, np) {
+    await R.createUser(nu, old.name, np, old.role, old.domainIds);
+    const q = await getDocs(query(collection(db, 'users'), where('username', '==', nu.trim().toLowerCase())));
+    const newId = q.docs[0]?.id; if (!newId) throw appErr('החשבון החדש לא נמצא');
+    const b = writeBatch(db);
+    for (const t of S.tasks.filter(t => t.assigneeId === old.id && isOpen(t))) {
+      const a = audit(b, 'task.update', 'task', t.id, { assignee_id: old.id }, { assignee_id: newId, reason: 'account replaced' });
+      b.update(doc(db, 'tasks', t.id), { assigneeId: newId, updated: serverTimestamp(), lastAudit: a });
+    }
+    const a = audit(b, 'user.replace', 'user', old.id, { active: true }, { active: false, replaced_by: newId });
+    b.update(doc(db, 'users', old.id), { active: false, lastAudit: a });
     await b.commit();
   },
   async updateUser(u, ch) {
@@ -408,7 +422,7 @@ const V = {
         <div><label>סיסמה ראשונית (10 תווים לפחות)</label><input id="xp" type="password" autocomplete="new-password"></div><div><label>תפקיד</label>${sel('xr', Object.entries(ROLES), 'soldier')}</div>
         <div><label>תחום</label>${sel('xd', [['', 'ללא'], ...domOpts(vis)], vis[0]?.id)}</div></div><button class="btn p" data-on="newUser">יצירה</button>`)
         + S.users.map(u => card(`<b>${esc(u.name)}${u.active ? '' : ' (מושבת)'}</b><p class="m">${esc(u.username)} · ${ROLES[u.role]}${u.domainIds.length ? ' · ' + esc(u.domainIds.map(dn).join(', ')) : ''}</p>
-        ${u.id !== S.me.id ? `<button class="btn" data-on="userDlg|${u.id}">עריכה</button><button class="btn" data-on="tgl|${u.id}">${u.active ? 'השבתה' : 'הפעלה'}</button>` : ''}`)).join('');
+        ${u.id !== S.me.id ? `<button class="btn" data-on="userDlg|${u.id}">עריכה</button>${u.active ? `<button class="btn" data-on="repDlg|${u.id}">החלפת חשבון</button>` : ''}<button class="btn" data-on="tgl|${u.id}">${u.active ? 'השבתה' : 'הפעלה'}</button>` : ''}`)).join('');
     } else if (S.sub === 'domains') {
       h = card(`<h2>תחום חדש</h2><label>שם התחום</label><input id="dn"><label>מתחת לתחום</label>${sel('dp', [['', 'ללא (תחום ראשי)'], ...domOpts(vis.filter(d => d.path.length < 4))], '')}<button class="btn p" data-on="newDom">הוספה</button>`)
         + all.map(d => `<div style="margin-inline-start:${(d.path.length - 1) * 18}px">${card(`<b>${esc(d.name)}${d.hidden ? ' (מוסתר)' : ''}</b><p class="m">רמה ${d.path.length}</p>
@@ -504,6 +518,19 @@ Object.assign(window, {
     if (p.length < 10) return say('הסיסמה קצרה מ־10 תווים');
     if (S.users.some(x => x.username === u.trim().toLowerCase())) return say('שם המשתמש כבר קיים');
     act(() => R.createUser(u, n, p, $('#xr').value, $('#xd').value ? [$('#xd').value] : []), 'המשתמש נוצר');
+  },
+  repDlg(id) {
+    const u = S.users.find(x => x.id === id), n = S.tasks.filter(t => t.assigneeId === id && isOpen(t)).length;
+    dialog(`<h2>החלפת חשבון: ${esc(u.name)}</h2><p class="m">למי ששכח סיסמה. נפתח חשבון חדש עם אותו שם, תפקיד ותחומים, ${n} משימות פתוחות עוברות אליו, והחשבון הישן מושבת. שום דבר לא נמחק.</p>
+      <label>שם משתמש חדש</label><input id="rpu" value="${esc(u.username + '2')}" autocapitalize="none"><label>סיסמה זמנית (10 תווים לפחות)</label><input id="rpp" type="password" autocomplete="new-password">
+      <p class="m">אחרי הכניסה הראשונה, החייל מחליף את הסיסמה במסך ההגדרות.</p><button class="btn p" data-on="repGo|${id}">החלפה</button>`);
+  },
+  repGo(id) {
+    const u = S.users.find(x => x.id === id), nu = $('#rpu').value, np = $('#rpp').value;
+    if (!validUsername(nu)) return say('שם משתמש: 3 עד 32 תווים, אותיות באנגלית, ספרות, נקודה או מקף');
+    if (S.users.some(x => x.username === nu.trim().toLowerCase())) return say('שם המשתמש כבר קיים');
+    if (np.length < 10) return say('הסיסמה קצרה מ־10 תווים');
+    closeDlg(); act(() => R.replaceAccount(u, nu, np), 'החשבון הוחלף. שם המשתמש החדש: ' + nu.trim().toLowerCase());
   },
   tgl(id) { const u = S.users.find(x => x.id === id); act(() => R.updateUser(u, { active: !u.active }), u.active ? 'המשתמש הושבת' : 'המשתמש הופעל'); },
   userDlg(id) {
