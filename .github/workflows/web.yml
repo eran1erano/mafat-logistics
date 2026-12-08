@@ -17,7 +17,11 @@ jobs:
         with: { distribution: temurin, java-version: "21" }
       - run: npm install --no-audit --no-fund
       - name: Firestore rules penetration tests (emulator)
-        run: npx firebase emulators:exec --only firestore --project demo-logi "node --test tests/rules.test.mjs"
+        run: npx firebase emulators:exec --only firestore --project demo-logi "node --test --test-reporter=spec tests/rules.test.mjs" 2>&1 | tee rules-tests.txt; test ${PIPESTATUS[0]} -eq 0
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: rules-tests, path: rules-tests.txt }
 
   deploy:
     needs: security-tests
