@@ -1,0 +1,188 @@
+rules_version = '2';
+
+// Logistics app - all permission checks live here (server side).
+// Every change must arrive in the same batch as its own audit record; the audit log is append-only.
+service cloud.firestore {
+  match /databases/{db}/documents {
+
+    // ---------- helpers ----------
+    function signedIn() { return request.auth != null; }
+    function userPath(u) { return /databases/$(db)/documents/users/$(u); }
+    function me() { return get(userPath(request.auth.uid)).data; }
+    function active() { return signedIn() && exists(userPath(request.auth.uid)) && me().active == true; }
+    function isSuper() { return active() && me().role == 'superadmin'; }
+    function isMgr() { return active() && me().role == 'domain_manager'; }
+    function isStaff() { return isSuper() || isMgr(); }
+    function dom(id) { return get(/databases/$(db)/documents/domains/$(id)).data; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function openStatuses() { return ['new', 'in_progress', 'pending_approval', 'returned']; }
+    function urgencies() { return ['normal', 'high', 'urgent', 'critical']; }
+
+    // Domain scope: the record carries its domain path p0..p3 (root .. leaf).
+    // A manager sees a record when any level of its path is one of the manager's domains.
+    function inScope(d) {
+      return isSuper() || (isMgr() && (d.p0 in me().domainIds || d.p1 in me().domainIds
+                                       || d.p2 in me().domainIds || d.p3 in me().domainIds));
+    }
+    function pathOk(d) {
+      let p = dom(d.domainId).path;
+      return d.p0 == p[0]
+        && d.p1 == (p.size() > 1 ? p[1] : null)
+        && d.p2 == (p.size() > 2 ? p[2] : null)
+        && d.p3 == (p.size() > 3 ? p[3] : null);
+    }
+    function pathList(d) { return [d.p0, d.p1, d.p2, d.p3]; }
+
+    // The change points at an audit record written in this same batch, by this user, about this item.
+    function audited(d, entity, entityId) {
+      let a = getAfter(/databases/$(db)/documents/audit/$(d.lastAudit)).data;
+      return a.entity == entity && a.entityId == entityId && a.uid == request.auth.uid && a.ts == request.time;
+    }
+    function text(s, max) { return s is string && s.size() <= max; }
+    function okDate(s) { return s == null || (s is string && s.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')); }
+    function assigneeOk(d) {
+      return d.assigneeId == null || (
+        get(userPath(d.assigneeId)).data.active == true
+        && (isSuper() || get(userPath(d.assigneeId)).data.domainIds.hasAny(pathList(d))));
+    }
+
+    // ---------- first-run setup ----------
+    match /meta/setup {
+      allow get: if true;
+      allow create: if signedIn() && getAfter(userPath(request.auth.uid)).data.role == 'superadmin';
+      allow update, delete: if false;
+    }
+
+    // ---------- audit log: append-only ----------
+    match /audit/{id} {
+      allow create: if signedIn()
+        && getAfter(userPath(request.auth.uid)).data.active == true
+        && request.resource.data.keys().hasOnly(['ts', 'uid', 'action', 'entity', 'entityId', 'before', 'after', 'result'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.ts == request.time
+        && request.resource.data.result == 'ok';
+      allow read: if isSuper() || (isStaff() && resource.data.entity == 'task');
+      allow update, delete: if false;
+    }
+
+    // ---------- users ----------
+    function validUser(d) {
+      return d.keys().hasOnly(['username', 'name', 'role', 'active', 'domainIds', 'created', 'lastAudit'])
+        && d.username is string && d.username.matches('^[a-z0-9._-]{3,32}$')
+        && text(d.name, 80) && d.name.size() > 0
+        && d.role in ['superadmin', 'domain_manager', 'soldier']
+        && d.active == true && d.domainIds is list && d.domainIds.size() <= 10
+        && d.created == request.time;
+    }
+    match /users/{uid} {
+      allow read: if (signedIn() && request.auth.uid == uid) || isStaff();
+      allow create: if validUser(request.resource.data) && audited(request.resource.data, 'user', uid) && (
+        isSuper()
+        || (signedIn() && request.auth.uid == uid && request.resource.data.role == 'superadmin'
+            && !exists(/databases/$(db)/documents/meta/setup)
+            && existsAfter(/databases/$(db)/documents/meta/setup)));
+      allow update: if isSuper()
+        && changed().hasOnly(['name', 'role', 'active', 'domainIds', 'lastAudit'])
+        && request.resource.data.role in ['superadmin', 'domain_manager', 'soldier']
+        && request.resource.data.active is bool
+        && request.resource.data.domainIds is list
+        && !(uid == request.auth.uid && (request.resource.data.active != true || request.resource.data.role != 'superadmin'))
+        && audited(request.resource.data, 'user', uid);
+      allow delete: if false;
+    }
+
+    // ---------- domains (up to 4 levels) ----------
+    match /domains/{id} {
+      allow read: if active();
+      allow create: if isSuper()
+        && request.resource.data.keys().hasOnly(['name', 'parentId', 'path', 'hidden', 'lastAudit'])
+        && text(request.resource.data.name, 80) && request.resource.data.name.size() > 0
+        && request.resource.data.hidden == false
+        && ((request.resource.data.parentId == null && request.resource.data.path == [id])
+            || (request.resource.data.parentId != null
+                && dom(request.resource.data.parentId).path.size() < 4
+                && request.resource.data.path == dom(request.resource.data.parentId).path.concat([id])))
+        && audited(request.resource.data, 'domain', id);
+      allow update: if isSuper()
+        && changed().hasOnly(['name', 'hidden', 'lastAudit'])
+        && text(request.resource.data.name, 80) && request.resource.data.hidden is bool
+        && audited(request.resource.data, 'domain', id);
+      allow delete: if false;
+    }
+
+    // ---------- tasks ----------
+    function soldierMove() {
+      let s = resource.data.status;
+      let to = request.resource.data.status;
+      return active() && resource.data.assigneeId == request.auth.uid
+        && changed().hasOnly(['status', 'note', 'updated', 'lastAudit'])
+        && request.resource.data.note == resource.data.note
+        && ((s in ['new', 'returned'] && to == 'in_progress')
+            || (s == 'in_progress' && to == (resource.data.requiresApproval ? 'pending_approval' : 'done')));
+    }
+    function staffChange() {
+      let n = request.resource.data;
+      let s = resource.data.status;
+      let to = n.status;
+      return inScope(resource.data)
+        && changed().hasOnly(['status', 'note', 'updated', 'lastAudit', 'title', 'description',
+                              'urgency', 'assigneeId', 'startDate', 'requiresApproval'])
+        // edits other than status are allowed only while the task is open
+        && (s in openStatuses() || changed().hasOnly(['status', 'note', 'updated', 'lastAudit']))
+        && (to == s
+            || (s == 'pending_approval' && to in ['done', 'returned'])
+            || (s in openStatuses() && to in ['done', 'rejected', 'cancelled']))
+        && (to == s || !(to in ['returned', 'rejected', 'cancelled']) || (n.note is string && n.note.size() > 0))
+        && text(n.title, 200) && n.title.size() > 0 && text(n.description, 4000)
+        && n.urgency in urgencies() && n.requiresApproval is bool && okDate(n.startDate)
+        && assigneeOk(n);
+    }
+    match /tasks/{id} {
+      allow read: if inScope(resource.data) || (active() && resource.data.assigneeId == request.auth.uid);
+      allow create: if isStaff()
+        && request.resource.data.keys().hasOnly(['title', 'description', 'domainId', 'urgency', 'status',
+             'requiresApproval', 'creatorId', 'assigneeId', 'startDate', 'note', 'intakeId', 'created',
+             'updated', 'lastAudit', 'p0', 'p1', 'p2', 'p3'])
+        && request.resource.data.creatorId == request.auth.uid
+        && request.resource.data.status == 'new'
+        && text(request.resource.data.title, 200) && request.resource.data.title.size() > 0
+        && text(request.resource.data.description, 4000)
+        && request.resource.data.urgency in urgencies()
+        && request.resource.data.requiresApproval is bool
+        && okDate(request.resource.data.startDate)
+        && request.resource.data.created == request.time && request.resource.data.updated == request.time
+        && pathOk(request.resource.data) && inScope(request.resource.data)
+        && assigneeOk(request.resource.data)
+        && audited(request.resource.data, 'task', id);
+      allow update: if request.resource.data.updated == request.time
+        && audited(request.resource.data, 'task', id)
+        && (soldierMove() || staffChange());
+      allow delete: if false;
+    }
+
+    // ---------- intake ----------
+    match /intake/{id} {
+      allow read: if inScope(resource.data);
+      allow create: if active()
+        && request.resource.data.keys().hasOnly(['title', 'details', 'source', 'domainId', 'status', 'createdBy',
+             'created', 'decisionNote', 'taskId', 'lastAudit', 'p0', 'p1', 'p2', 'p3'])
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.status == 'new'
+        && text(request.resource.data.title, 200) && request.resource.data.title.size() > 0
+        && text(request.resource.data.details, 4000) && text(request.resource.data.source, 200)
+        && request.resource.data.taskId == null && request.resource.data.decisionNote == ''
+        && request.resource.data.created == request.time
+        && pathOk(request.resource.data) && dom(request.resource.data.domainId).hidden == false
+        && audited(request.resource.data, 'intake', id);
+      allow update: if inScope(resource.data) && resource.data.status == 'new'
+        && audited(request.resource.data, 'intake', id)
+        && ((request.resource.data.status == 'approved'
+             && changed().hasOnly(['status', 'taskId', 'lastAudit'])
+             && getAfter(/databases/$(db)/documents/tasks/$(request.resource.data.taskId)).data.intakeId == id)
+            || (request.resource.data.status == 'rejected'
+             && changed().hasOnly(['status', 'decisionNote', 'lastAudit'])
+             && text(request.resource.data.decisionNote, 1000) && request.resource.data.decisionNote.size() > 0));
+      allow delete: if false;
+    }
+  }
+}
