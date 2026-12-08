@@ -1,0 +1,55 @@
+name: Web app, security tests and deploy
+
+on:
+  push:
+    branches: [main]
+    paths: ["web/**", "firestore.rules", "firebase.json", "tests/**", ".github/workflows/web.yml"]
+  workflow_dispatch:
+
+jobs:
+  security-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: "21" }
+      - run: npm install --no-audit --no-fund
+      - name: Firestore rules penetration tests (emulator)
+        run: npx firebase emulators:exec --only firestore --project demo-logi "node --test tests/rules.test.mjs"
+
+  deploy:
+    needs: security-tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - name: Build web app
+        working-directory: web
+        run: npm install --no-audit --no-fund && npm run build
+      # Keyless sign-in to Google Cloud (Workload Identity Federation). No stored keys.
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/473100670385/locations/global/workloadIdentityPools/github/providers/mafat-repo
+          service_account: github-deploy@mafat-logistics.iam.gserviceaccount.com
+      - name: Deploy site and security rules
+        run: npx --yes firebase-tools@13 deploy --only hosting,firestore:rules --project mafat-logistics --non-interactive
+
+  live-probe:
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - name: External black-box probe of the live project
+        env:
+          FB_KEY: AIzaSyBis5eE-yPkYeBEaJWFgJnB14P1V8WOvWU
+        run: node tests/live-probe.mjs | tee probe.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: live-probe, path: probe.txt }

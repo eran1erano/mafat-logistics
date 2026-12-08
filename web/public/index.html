@@ -1,0 +1,42 @@
+<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>מערכת שליטה, ניהול ובקרה לוגיסטית</title>
+<meta name="theme-color" content="#0A0A0A">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="לוגיסטיקה">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="icon" href="/icon-192.png">
+<style>
+:root{--bg:#0E0E0E;--card:#17171A;--ink:#EFE9D8;--mut:#9A9588;--line:#2A2824;--gold:#D8B260;--gl:#F6E3A8;--blk:#0A0A0A;--ok:#5FB38C;--wa:#E0AE4A;--er:#D0675A;--sf:#1F1E1C;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+*{box-sizing:border-box}html,body{margin:0}body{background:radial-gradient(900px 480px at 85% -8%,#2b2212,transparent 62%) fixed,var(--bg);color:var(--ink);font:400 15px/1.55 "Heebo","Segoe UI",Arial,sans-serif}
+h1{margin:0 0 4px;font-size:27px;background:linear-gradient(90deg,#C9A24E,#F6E3A8);-webkit-background-clip:text;background-clip:text;color:transparent}h2{font-size:17px;margin:0 0 8px}.m{color:var(--mut);font-size:13px}
+.app{display:grid;grid-template-columns:230px 1fr;min-height:100vh}.side{background:var(--blk);border-inline-end:1px solid #3a2f16;padding:18px 12px;position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:6px}
+.side>img{width:84px;margin:0 auto 4px}.side .t{text-align:center;color:var(--gl);font-weight:700;font-size:13px;margin-bottom:12px}
+.side a,.chips a{color:#EFE6CC;text-decoration:none;padding:9px 12px;border-radius:10px;font-size:14px;display:block;cursor:pointer}.side a.on,.chips a.on{background:linear-gradient(90deg,#C9A24E,#F6E3A8);color:#1a1405;font-weight:700}
+.ft{margin-top:auto;display:flex;gap:10px;justify-content:center}.ft img{width:44px}.chips{display:none}
+.top{display:flex;align-items:center;gap:12px;padding:12px 24px;background:var(--card);border-bottom:1px solid var(--line)}main{padding:24px;max-width:1180px}
+.g{display:grid;gap:14px}.k{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}.c2{grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+.card{background:linear-gradient(180deg,#1b1b1e,#151517);border:1px solid var(--line);border-radius:18px;padding:16px;box-shadow:inset 0 1px 0 #ffffff0a,0 10px 26px #0007}
+.kpi{border-inline-start:4px solid var(--gold)}.kpi b{display:block;font-size:30px;line-height:1.1;color:var(--gl)}.kpi.w{border-color:var(--wa)}.kpi.e{border-color:var(--er)}
+.tag{display:inline-block;border-radius:99px;padding:2px 10px;font-size:12px;font-weight:500;background:var(--sf)}.tag.o{background:#5FB38C22;color:var(--ok)}.tag.w{background:#E0AE4A22;color:var(--wa)}.tag.e{background:#D0675A22;color:var(--er)}
+.btn{border:1px solid #3a3118;border-radius:10px;padding:8px 14px;font:500 13px inherit;font-family:inherit;cursor:pointer;background:var(--blk);color:var(--gl);margin:2px}.btn.p{background:linear-gradient(90deg,#B98F3C,#E9CB7E);color:#1a1405}
+input,select,textarea{background:var(--sf);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:9px 11px;font:inherit;width:100%}label{display:block;font-size:13px;color:var(--mut);margin:8px 0 3px}
+.sc{overflow-x:auto}table{width:100%;border-collapse:collapse}th,td{text-align:right;padding:9px 8px;border-top:1px solid var(--line);white-space:nowrap}th{font-weight:500;color:var(--mut);font-size:13px;border:0}
+.login{min-height:100vh;background:var(--blk);display:grid;place-items:center;padding:20px;color:#EFE6CC}.box{width:100%;max-width:380px;text-align:center}.box h1{margin-top:8px}.login input{background:#171613;border-color:#3a3426;color:#fff;margin:6px 0}.login .btn{width:100%;padding:12px;margin-top:10px}
+.err{color:var(--er);font-size:13px;min-height:20px}.toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#000;color:var(--gl);padding:10px 16px;border-radius:12px;display:none;z-index:9;max-width:90vw}
+.hg{display:flex;flex-wrap:wrap;gap:12px;justify-content:center;padding:8px 0}.hx{width:118px;height:118px;border-radius:50%;display:grid;place-items:center;padding:4px;filter:drop-shadow(0 8px 12px #000a)}
+.hx.g{background:linear-gradient(150deg,#5E9C80,#2E5E49)}.hx.a{background:linear-gradient(150deg,#D6B04E,#7E6120)}.hx.r{background:linear-gradient(150deg,#C0645A,#6E2B25)}
+.in{width:100%;height:100%;border-radius:50%;background:radial-gradient(circle at 50% 35%,#1d1d1f,#0d0d0e 75%);display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:0 12px;box-shadow:inset 0 0 22px #000}.in b{font-size:14px;line-height:1.2}.in span{font-size:12px;font-weight:700}
+.hx.g span{color:#6DBF98}.hx.a span{color:#EBC25E}.hx.r span{color:#E08A7E}.fcs{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.fc{border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:99px;padding:7px 15px;cursor:pointer;font:inherit}.fc.on{border-color:var(--gold);color:var(--gl)}
+@media(max-width:860px){.app{display:block}.side{display:none}.chips{display:flex;gap:6px;overflow-x:auto;padding:10px 14px;background:var(--blk)}.chips a{white-space:nowrap}.top{padding:10px 14px}main{padding:14px}}
+
+.tag.b{background:#7FA7D922;color:#7FA7D9}.kpi.b{border-color:#7FA7D9}.dg{margin:14px 0 4px;color:#7FA7D9;font-weight:500}
+.dq{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}.dq .fc{padding:5px 12px;font-size:13px}
+dialog{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:18px;max-width:560px;width:94vw;padding:18px}
+dialog::backdrop{background:#000a}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.hist{font-size:12px;color:var(--mut)}
+.cards .card{margin:8px 0}.cards .card .m{margin:2px 0}
+@media(max-width:860px){table.tt{display:none}}@media(min-width:861px){.cards.mob{display:none}}
+</style></head><body><div id="v"></div><div class="toast" id="t"></div><dialog id="dlg"></dialog>
+<script type="module" src="/app.js"></script></body></html>

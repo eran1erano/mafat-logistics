@@ -1,0 +1,10 @@
+{
+  "name": "mafat-logistics-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/app.js --bundle --minify --format=esm --target=es2020 --outfile=dist/app.js && cp -r public/. dist/"
+  },
+  "dependencies": { "firebase": "^11.0.0" },
+  "devDependencies": { "esbuild": "^0.24.0" }
+}
