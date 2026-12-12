@@ -71,7 +71,10 @@ data class Task(
     val startTime: LocalTime? = null, val deadline: LocalDateTime? = null,
     val vehicleId: String? = null, val fuel: String? = null, val staffTask: Boolean = false, val fuelFor: String? = null,
     val p: List<String?> = listOf(null, null, null, null),
+    val checklist: List<Check> = emptyList(), val items: List<Item> = emptyList(), val loan: Loan? = null, val recurringId: String? = null,
 ) {
+    /** Loaned items not yet back at logistics. */
+    val outstanding get() = items.filter { it.kind == "loan" && !it.returned }
     val open get() = status in L.OPEN
 
     /** When the task becomes active: its date (and hour, if set), or 0 = right away. */
@@ -117,6 +120,9 @@ data class Task(
             d.getString("deadline")?.let { runCatching { LocalDateTime.parse(it) }.getOrNull() },
             d.getString("vehicleId"), d.getString("fuel"), d.getBoolean("staffTask") ?: false, d.getString("fuelFor"),
             (0..3).map { d.getString("p$it") },
+            (d.get("checklist") as? List<*>)?.mapNotNull { Check.of(it) } ?: emptyList(),
+            (d.get("items") as? List<*>)?.mapNotNull { Item.of(it) } ?: emptyList(),
+            Loan.of(d.get("loan")), d.getString("recurringId"),
         )
     }
 }
@@ -152,16 +158,100 @@ fun ms(d: DocumentSnapshot, f: String): Long = d.getTimestamp(f)?.toDate()?.time
 fun fmtTime(ms: Long): String =
     if (ms == 0L) "" else DateTimeFormatter.ofPattern("dd/MM HH:mm").format(Instant.ofEpochMilli(ms).atZone(L.ZONE))
 
-data class Vehicle(val id: String, val name: String, val plate: String, val code: String, val fuelCode: String, val active: Boolean) {
+data class Vehicle(
+    val id: String, val name: String, val plate: String, val code: String, val fuelCode: String, val active: Boolean,
+    val testExpiry: LocalDate? = null, val insuranceExpiry: LocalDate? = null, val serviceKm: Long? = null,
+) {
     val label get() = "$name · $plate"
 
     companion object {
         fun of(d: DocumentSnapshot) = Vehicle(
             d.id, d.getString("name").orEmpty(), d.getString("plate").orEmpty(), d.getString("code").orEmpty(),
             d.getString("fuelCode").orEmpty(), d.getBoolean("active") ?: true,
+            d.getString("testExpiry")?.let { runCatching { LocalDate.parse(it) }.getOrNull() },
+            d.getString("insuranceExpiry")?.let { runCatching { LocalDate.parse(it) }.getOrNull() },
+            d.getLong("serviceKm"),
         )
     }
 }
+
+data class Check(val t: String, val done: Boolean) {
+    fun map() = mapOf("t" to t, "done" to done)
+    companion object { fun of(x: Any?) = (x as? Map<*, *>)?.let { Check(it["t"] as? String ?: "", it["done"] as? Boolean ?: false) } }
+}
+
+/** One equipment line: "loan" must come back to logistics, "consumable" is given for good. */
+data class Item(val name: String, val qty: Long, val kind: String, val returned: Boolean = false, val returnedAt: String? = null, val returnedBy: String? = null) {
+    fun map() = mapOf("name" to name, "qty" to qty, "kind" to kind, "returned" to returned, "returnedAt" to returnedAt, "returnedBy" to returnedBy)
+    companion object {
+        fun of(x: Any?) = (x as? Map<*, *>)?.let {
+            Item(it["name"] as? String ?: "", (it["qty"] as? Number)?.toLong() ?: 1, it["kind"] as? String ?: "consumable",
+                it["returned"] as? Boolean ?: false, it["returnedAt"] as? String, it["returnedBy"] as? String)
+        }
+    }
+}
+
+/** Who borrowed the equipment of a task, until when, and the borrower's signature on hand-over. */
+data class Loan(val name: String, val unit: String, val phone: String, val due: LocalDate?, val sig: String?, val signedAt: String?, val signedBy: String?) {
+    fun map() = mapOf("name" to name, "unit" to unit, "phone" to phone, "due" to due?.toString(), "sig" to sig, "signedAt" to signedAt, "signedBy" to signedBy)
+    companion object {
+        fun of(x: Any?) = (x as? Map<*, *>)?.let {
+            Loan(it["name"] as? String ?: "", it["unit"] as? String ?: "", it["phone"] as? String ?: "",
+                (it["due"] as? String)?.let { d -> runCatching { LocalDate.parse(d) }.getOrNull() },
+                it["sig"] as? String, it["signedAt"] as? String, it["signedBy"] as? String)
+        }
+    }
+}
+
+data class Template(
+    val id: String, val name: String, val title: String, val description: String, val urgency: String,
+    val requiresApproval: Boolean, val checklist: List<Check>, val items: List<Item>, val createdBy: String,
+) {
+    companion object {
+        fun of(d: DocumentSnapshot) = Template(
+            d.id, d.getString("name").orEmpty(), d.getString("title").orEmpty(), d.getString("description").orEmpty(),
+            d.getString("urgency") ?: "normal", d.getBoolean("requiresApproval") ?: false,
+            (d.get("checklist") as? List<*>)?.mapNotNull { Check.of(it) } ?: emptyList(),
+            (d.get("items") as? List<*>)?.mapNotNull { Item.of(it) } ?: emptyList(), d.getString("createdBy").orEmpty(),
+        )
+    }
+}
+
+/** A rule that opens the same task again: daily, on weekdays (0 = Sunday), or on days of the month. */
+data class Recurring(
+    val id: String, val title: String, val description: String, val domainId: String, val urgency: String, val assigneeId: String?,
+    val requiresApproval: Boolean, val checklist: List<Check>, val startTime: String?, val vehicleId: String?,
+    val freq: String, val days: List<Int>, val active: Boolean, val lastGen: LocalDate?,
+) {
+    fun due(d: LocalDate) = when (freq) {
+        "daily" -> true
+        "weekly" -> (d.dayOfWeek.value % 7) in days
+        else -> d.dayOfMonth in days
+    }
+    fun label(): String = when (freq) {
+        "daily" -> "כל יום"
+        "weekly" -> "כל שבוע: " + days.sorted().joinToString(", ") { listOf("ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת")[it] }
+        else -> "כל חודש ב־" + days.sorted().joinToString(", ")
+    } + (startTime?.let { " · $it" } ?: "")
+
+    companion object {
+        fun of(d: DocumentSnapshot) = Recurring(
+            d.id, d.getString("title").orEmpty(), d.getString("description").orEmpty(), d.getString("domainId").orEmpty(),
+            d.getString("urgency") ?: "normal", d.getString("assigneeId"), d.getBoolean("requiresApproval") ?: false,
+            (d.get("checklist") as? List<*>)?.mapNotNull { Check.of(it) } ?: emptyList(), d.getString("startTime"), d.getString("vehicleId"),
+            d.getString("freq") ?: "weekly", (d.get("days") as? List<*>)?.mapNotNull { (it as? Number)?.toInt() } ?: emptyList(),
+            d.getBoolean("active") ?: true, d.getString("lastGen")?.let { runCatching { LocalDate.parse(it) }.getOrNull() },
+        )
+    }
+}
+
+data class VLog(val id: String, val type: String, val km: Long?, val date: String, val note: String, val by: String, val created: Long) {
+    companion object {
+        fun of(d: DocumentSnapshot) = VLog(d.id, d.getString("type") ?: "note", d.getLong("km"), d.getString("date").orEmpty(),
+            d.getString("note").orEmpty(), d.getString("by").orEmpty(), ms(d, "created"))
+    }
+}
+val LOGTYPE = linkedMapOf("km" to "קילומטראז'", "service" to "טיפול", "note" to "הערה")
 
 data class TaskFile(val id: String, val name: String, val data: String, val by: String, val created: Long) {
     companion object {

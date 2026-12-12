@@ -85,12 +85,112 @@ object Repo {
         return docs.distinctBy { it.id }.map(Task::of).sortedByDescending { it.created }
     }
 
+    /** Checklist ticks, equipment lines, loan record and returns — by the assignee or a manager. */
+    suspend fun saveWork(t: Task, checklist: List<Check>, items: List<Item>, loan: Loan?, what: String) {
+        val b = db.batch()
+        val a = newAudit(b, "task.work", "task", t.id, null, mapOf("what" to what))
+        b.update(db.collection("tasks").document(t.id), mapOf(
+            "checklist" to checklist.map { it.map() }, "items" to items.map { it.map() }, "loan" to loan?.map(),
+            "updated" to FieldValue.serverTimestamp(), "lastAudit" to a,
+        ))
+        b.commit().await()
+    }
+
+    // ---------- templates ----------
+    suspend fun templates(): List<Template> = db.collection("templates").get().await().documents.map(Template::of).sortedBy { it.name }
+
+    suspend fun saveTemplate(name: String, title: String, description: String, urgency: String, appr: Boolean, checklist: List<Check>, items: List<Item>) {
+        val b = db.batch()
+        val ref = db.collection("templates").document()
+        val a = newAudit(b, "template.create", "template", ref.id, null, mapOf("name" to name))
+        b.set(ref, mapOf(
+            "name" to name.trim(), "title" to title.trim(), "description" to description.trim(), "urgency" to urgency, "requiresApproval" to appr,
+            "checklist" to checklist.map { it.map() }, "items" to items.map { Item(it.name, it.qty, it.kind).map() }, "createdBy" to uid(), "lastAudit" to a,
+        ))
+        b.commit().await()
+    }
+
+    suspend fun deleteTemplate(t: Template) { db.collection("templates").document(t.id).delete().await() }
+
+    // ---------- recurring ----------
+    suspend fun recurring(me: User, doms: List<Domain>): List<Recurring> {
+        val c = db.collection("recurring")
+        val docs = if (me.isSuper) c.get().await().documents else scoped(c, me, doms)
+        return docs.distinctBy { it.id }.map(Recurring::of).sortedBy { it.title }
+    }
+
+    suspend fun saveRecurring(r: Recurring?, data: Map<String, Any?>, domain: Domain) {
+        val b = db.batch()
+        val ref = if (r == null) db.collection("recurring").document() else db.collection("recurring").document(r.id)
+        val a = newAudit(b, if (r == null) "recurring.create" else "recurring.update", "recurring", ref.id, null, mapOf("title" to data["title"], "freq" to data["freq"], "active" to data["active"]))
+        val base = mapOf("createdBy" to uid(), "lastGen" to r?.lastGen?.toString())
+        b.set(ref, base + data + mapOf("domainId" to domain.id, "lastAudit" to a) + pathFields(domain))
+        b.commit().await()
+    }
+
+    /**
+     * Opens the tasks of every active rule for the coming week (planned tasks), once per day.
+     * Runs when a manager opens the app. Each task has a fixed id (rule + date), so two managers
+     * opening at once cannot create it twice.
+     */
+    suspend fun generateRecurring(rules: List<Recurring>, doms: List<Domain>, existing: Set<String>): Int {
+        val today = L.today()
+        val until = today.plusDays(6)
+        var made = 0
+        for (r in rules.filter { it.active }) {
+            val from = maxOf(today, r.lastGen?.plusDays(1) ?: today)
+            if (from.isAfter(until)) continue
+            val d = doms.find { it.id == r.domainId } ?: continue
+            val b = db.batch()
+            var day = from
+            while (!day.isAfter(until)) {
+                val id = "rec_${r.id}_$day"
+                if (r.due(day) && id !in existing) {
+                    createTask(r.title, r.description, d, r.urgency, r.assigneeId, r.requiresApproval, day, null, b,
+                        r.startTime?.let { runCatching { java.time.LocalTime.parse(it) }.getOrNull() }, null, r.vehicleId, false,
+                        r.checklist.map { Check(it.t, false) }, recurringId = r.id, fixedId = id)
+                    made++
+                }
+                day = day.plusDays(1)
+            }
+            val a = newAudit(b, "recurring.generate", "recurring", r.id, r.lastGen?.toString(), until.toString())
+            b.update(db.collection("recurring").document(r.id), mapOf("lastGen" to until.toString(), "lastAudit" to a))
+            runCatching { b.commit().await() }
+        }
+        return made
+    }
+
+    // ---------- vehicle log ----------
+    suspend fun vehicleLog(v: Vehicle): List<VLog> =
+        db.collection("vehicles").document(v.id).collection("log").get().await().documents.map(VLog::of).sortedByDescending { it.created }
+
+    suspend fun lastKm(v: Vehicle): Long? =
+        db.collection("vehicles").document(v.id).collection("log").whereEqualTo("type", "km").get().await().documents
+            .map(VLog::of).maxByOrNull { it.created }?.km
+
+    fun addLog(b: WriteBatch, v: String, type: String, km: Long?, note: String, taskId: String?) {
+        val ref = db.collection("vehicles").document(v).collection("log").document()
+        val a = newAudit(b, "vehicle.log", "vehicle", v, null, mapOf("type" to type, "km" to km, "note" to note))
+        b.set(ref, mapOf(
+            "type" to type, "km" to km, "date" to L.today().toString(), "note" to note.take(500), "by" to uid(),
+            "created" to FieldValue.serverTimestamp(), "taskId" to taskId, "lastAudit" to a,
+        ))
+    }
+
+    suspend fun addLog(v: Vehicle, type: String, km: Long?, note: String) {
+        val b = db.batch(); addLog(b, v.id, type, km, note, null); b.commit().await()
+    }
+
     suspend fun vehicles(): List<Vehicle> = db.collection("vehicles").get().await().documents.map(Vehicle::of).sortedBy { it.name }
 
-    suspend fun saveVehicle(v: Vehicle?, name: String, plate: String, code: String, fuelCode: String, active: Boolean) {
+    suspend fun saveVehicle(
+        v: Vehicle?, name: String, plate: String, code: String, fuelCode: String, active: Boolean,
+        testExpiry: LocalDate? = v?.testExpiry, insuranceExpiry: LocalDate? = v?.insuranceExpiry, serviceKm: Long? = v?.serviceKm,
+    ) {
         val b = db.batch()
         val ref = if (v == null) db.collection("vehicles").document() else db.collection("vehicles").document(v.id)
-        val data = mapOf("name" to name.trim(), "plate" to plate.trim(), "code" to code.trim(), "fuelCode" to fuelCode.trim(), "active" to active)
+        val data = mapOf("name" to name.trim(), "plate" to plate.trim(), "code" to code.trim(), "fuelCode" to fuelCode.trim(), "active" to active,
+            "testExpiry" to testExpiry?.toString(), "insuranceExpiry" to insuranceExpiry?.toString(), "serviceKm" to serviceKm)
         val a = newAudit(b, if (v == null) "vehicle.create" else "vehicle.update", "vehicle", ref.id, v?.let { mapOf("name" to it.name, "plate" to it.plate, "active" to it.active) }, data)
         b.set(ref, data + mapOf("lastAudit" to a))
         b.commit().await()
@@ -134,8 +234,9 @@ object Repo {
      * Finishing a vehicle task: the fuel report is saved with the status. "Low fuel" opens,
      * in the same batch, a refuel task for the next day on the same vehicle and driver.
      */
-    suspend fun finishVehicle(t: Task, to: String, fuel: String, vehicle: Vehicle?) {
+    suspend fun finishVehicle(t: Task, to: String, fuel: String, vehicle: Vehicle?, km: Long? = null) {
         val b = db.batch()
+        if (km != null && t.vehicleId != null) addLog(b, t.vehicleId, "km", km, "בסיום משימה: " + t.title, t.id)
         val a = newAudit(b, "task.status", "task", t.id, t.status, mapOf("to" to to, "fuel" to fuel))
         b.update(db.collection("tasks").document(t.id), mapOf(
             "status" to to, "fuel" to fuel, "updated" to FieldValue.serverTimestamp(), "lastAudit" to a,
@@ -197,17 +298,20 @@ object Repo {
         requiresApproval: Boolean, startDate: LocalDate?, intakeId: String? = null, batch: WriteBatch? = null,
         startTime: java.time.LocalTime? = null, deadline: java.time.LocalDateTime? = null,
         vehicleId: String? = null, staffTask: Boolean = false,
+        checklist: List<Check> = emptyList(), items: List<Item> = emptyList(), loan: Loan? = null,
+        recurringId: String? = null, fixedId: String? = null,
     ): String {
         // an hour without a date means "today at that hour"
         val sd = startDate ?: if (startTime != null) L.today() else null
         val b = batch ?: db.batch()
-        val ref = db.collection("tasks").document()
+        val ref = if (fixedId != null) db.collection("tasks").document(fixedId) else db.collection("tasks").document()
         val a = newAudit(b, "task.create", "task", ref.id, null, mapOf("title" to title, "domain_id" to domain.id, "urgency" to urgency, "assignee_id" to assigneeId, "date" to sd?.toString(), "time" to L.timeStr(startTime), "deadline" to L.dlStr(deadline)))
         b.set(ref, mapOf(
             "title" to title.trim(), "description" to description.trim(), "domainId" to domain.id, "urgency" to urgency,
             "status" to "new", "requiresApproval" to requiresApproval, "creatorId" to uid(), "assigneeId" to assigneeId,
             "startDate" to sd?.toString(), "startTime" to L.timeStr(startTime), "deadline" to L.dlStr(deadline),
-            "vehicleId" to vehicleId, "staffTask" to staffTask, "note" to "", "intakeId" to intakeId,
+            "vehicleId" to vehicleId, "staffTask" to staffTask, "note" to "",
+            "checklist" to checklist.map { it.map() }, "items" to items.map { it.map() }, "loan" to loan?.map(), "recurringId" to recurringId, "intakeId" to intakeId,
             "created" to FieldValue.serverTimestamp(), "updated" to FieldValue.serverTimestamp(), "lastAudit" to a,
         ) + pathFields(domain))
         if (batch == null) b.commit().await()

@@ -204,8 +204,9 @@ fun VehiclePicker(st: St, domId: String?, value: String?, onChange: (String?) ->
 
 /** End-of-drive fuel report. "Missing fuel" opens a refuel task for tomorrow automatically. */
 @Composable
-fun FuelDialog(v: Vehicle?, close: () -> Unit, ok: (String) -> Unit) {
+fun FuelDialog(v: Vehicle?, close: () -> Unit, ok: (String, Long?) -> Unit) {
     var f by remember { mutableStateOf<String?>(null) }
+    var km by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = close, containerColor = C.card,
         title = { Text("סיום נסיעה – דיווח דלק", color = C.gl) },
@@ -225,9 +226,11 @@ fun FuelDialog(v: Vehicle?, close: () -> Unit, ok: (String) -> Unit) {
                     }
                 }
                 if (f == "low") Muted("תיפתח אוטומטית משימת השלמת דלק למחר על אותו רכב. המנהל יכול להעביר אותה למבצע אחר.", 12)
+                Gap(6)
+                Field("קילומטראז' בסיום הנסיעה (לא חובה)", km, { km = it.filter { c -> c.isDigit() }.take(7) })
             }
         },
-        confirmButton = { TextButton({ f?.let(ok) }, enabled = f != null) { Text("אישור וסיום") } },
+        confirmButton = { TextButton({ f?.let { ok(it, km.toLongOrNull()) } }, enabled = f != null) { Text("אישור וסיום") } },
         dismissButton = { TextButton(close) { Text("ביטול") } },
     )
 }
@@ -386,6 +389,7 @@ fun taskRows(st: St, list: List<Task>): List<List<String>> {
         "מזהה", "כותרת", "תיאור", "סוג משימה", "תחום ראשי", "תחום מלא", "דחיפות", "סטטוס", "מבצע", "תפקיד המבצע",
         "נוצרה על ידי", "נוצרה", "תאריך ביצוע", "שעת התחלה", "דד ליין", "עודכנה", "זמן טיפול", "רכב", "מספר רכב",
         "קוד רכב", "דיווח דלק", "נדרש אישור מנהל", "נימוק אחרון", "מקור (בקשת קליטה)",
+        "שלבים (בוצעו/סה\"כ)", "ציוד חד פעמי", "ציוד מושאל", "מושאל שטרם הוחזר", "שואל", "יחידת השואל", "טלפון השואל", "להחזיר עד", "נחתם", "משימה חוזרת",
     )
     return listOf(head) + list.map { t ->
         val v = st.veh(t.vehicleId)
@@ -398,6 +402,12 @@ fun taskRows(st: St, list: List<Task>): List<List<String>> {
             if (t.scheduled) "מתוכננת" else when (t.sla()) { "breach" -> "חריגה"; "warn80", "warn50" -> "מתקרבת"; else -> "תקין" } + " ${t.slaPct()}%",
             v?.name ?: "", v?.plate ?: "", v?.code ?: "", FUEL[t.fuel] ?: "", if (t.requiresApproval) "כן" else "לא", t.note,
             if (t.intakeId != null) "כן" else "",
+            if (t.checklist.isEmpty()) "" else "${t.checklist.count { it.done }}/${t.checklist.size}",
+            t.items.filter { it.kind != "loan" }.joinToString(", ") { "${it.qty} ${it.name}" },
+            t.items.filter { it.kind == "loan" }.joinToString(", ") { "${it.qty} ${it.name}" },
+            t.outstanding.joinToString(", ") { "${it.qty} ${it.name}" },
+            t.loan?.name ?: "", t.loan?.unit ?: "", t.loan?.phone ?: "", t.loan?.due?.format(L.DAY) ?: "",
+            if (t.loan?.sig != null) "כן" else if (t.loan != null) "לא" else "", if (t.recurringId != null) "כן" else "",
         )
     }
 }
@@ -449,6 +459,7 @@ fun ReportsScreen(st: St) {
     val stamp = DateTimeFormatter.ofPattern("yyyy-MM-dd_HHmm").format(java.time.LocalDateTime.now(L.ZONE))
     Page {
         H1("דוחות וניתוח")
+        WeeklySummary(st)
         if (me.isManager) Muted("מוצגות המשימות של התחומים שלך ומשימות הסגל שלך.", 13)
         Card {
             H2("סינון")
@@ -532,6 +543,15 @@ suspend fun fullExport(st: St): List<Pair<String, List<List<String>>>> {
         listOf(i.title, i.details, i.source, st.dn(i.domainId), mapOf("new" to "חדשה", "approved" to "אושרה", "rejected" to "נדחתה")[i.status] ?: i.status,
             st.un(i.createdBy), fmtFull(i.created), i.decisionNote)
     })
+    out += "ציוד מושאל" to (listOf(listOf("משימה", "פריט", "כמות", "שואל", "יחידה", "טלפון", "להחזיר עד", "הוחזר", "הוחזר בתאריך", "סומן על ידי", "נחתם")) +
+        st.tasks.flatMap { t -> t.items.filter { it.kind == "loan" }.map { i ->
+            listOf(t.title, i.name, "${i.qty}", t.loan?.name ?: "", t.loan?.unit ?: "", t.loan?.phone ?: "", t.loan?.due?.format(L.DAY) ?: "",
+                if (i.returned) "כן" else "לא", fmtStamp(i.returnedAt), st.un(i.returnedBy), if (t.loan?.sig != null) "כן" else "לא")
+        } })
+    out += "יומן רכבים" to (listOf(listOf("רכב", "מספר רכב", "זמן", "סוג", "קילומטראז'", "הערה", "נרשם על ידי")) +
+        st.vehicles.flatMap { v -> runCatching { Repo.vehicleLog(v) }.getOrDefault(emptyList()).map { e ->
+            listOf(v.name, v.plate, fmtFull(e.created), LOGTYPE[e.type] ?: e.type, e.km?.toString() ?: "", e.note, st.un(e.by))
+        } })
     out += "תחומים" to (listOf(listOf("תחום", "נתיב מלא", "מוסתר")) + st.doms.map { d -> listOf(d.name, st.dn(d.id), if (d.hidden) "כן" else "לא") })
     if (st.me?.isSuper == true) {
         val rows = runCatching { Repo.auditLog() }.getOrDefault(emptyList())
@@ -553,7 +573,11 @@ fun VehiclesAdmin(st: St) {
     var plate by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var fuel by remember { mutableStateOf("") }
-    fun clear() { edit = null; name = ""; plate = ""; code = ""; fuel = "" }
+    var test by remember { mutableStateOf<LocalDate?>(null) }
+    var ins by remember { mutableStateOf<LocalDate?>(null) }
+    var svc by remember { mutableStateOf("") }
+    var logFor by remember { mutableStateOf<Vehicle?>(null) }
+    fun clear() { edit = null; name = ""; plate = ""; code = ""; fuel = ""; test = null; ins = null; svc = "" }
     Muted("משימה בתחום שיש בשמו \"רכב\" (למשל רכב ותחבורה, וכל תת־תחום שלו) מחייבת בחירת רכב. הנהג רואה את פרטי הרכב במשימה.", 13)
     Card {
         H2(if (edit == null) "רכב חדש" else "עריכת רכב")
@@ -561,10 +585,14 @@ fun VehiclesAdmin(st: St) {
         Field("מספר רכב", plate, { plate = it })
         Field("קוד רכב", code, { code = it })
         Field("קוד דלק", fuel, { fuel = it })
+        ExpiryField("טסט בתוקף עד", test) { test = it }
+        ExpiryField("ביטוח בתוקף עד", ins) { ins = it }
+        Field("טיפול הבא בקילומטראז' (לא חובה)", svc, { svc = it.filter { c -> c.isDigit() }.take(7) })
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             GoldButton(if (edit == null) "הוספה" else "שמירה", Modifier.weight(1f)) {
                 if (name.isBlank() || plate.isBlank()) toast(ctx, "חסרים סוג רכב או מספר רכב")
-                else { val v = edit; scope.act(ctx, st, if (v == null) "הרכב נוסף" else "הרכב עודכן") { Repo.saveVehicle(v, name, plate, code, fuel, v?.active ?: true) }; clear() }
+                else { val v = edit; val t0 = test; val i0 = ins; val s0 = svc.toLongOrNull()
+                    scope.act(ctx, st, if (v == null) "הרכב נוסף" else "הרכב עודכן") { Repo.saveVehicle(v, name, plate, code, fuel, v?.active ?: true, t0, i0, s0) }; clear() }
             }
             if (edit != null) DarkButton("ביטול") { clear() }
         }
@@ -574,12 +602,42 @@ fun VehiclesAdmin(st: St) {
         Card(accent = if (v.active) C.gold else C.mut) {
             Text(v.name + if (v.active) "" else " (לא פעיל)", color = C.ink, fontWeight = FontWeight.Medium)
             Muted("מספר: ${v.plate} · קוד רכב: ${v.code} · קוד דלק: ${v.fuelCode}")
+            Muted(listOfNotNull(v.testExpiry?.let { "טסט עד " + it.format(L.DAY) }, v.insuranceExpiry?.let { "ביטוח עד " + it.format(L.DAY) },
+                st.km[v.id]?.let { "$it ק\"מ" }, v.serviceKm?.let { "טיפול ב־$it" }).joinToString(" · "), 12)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                DarkButton("עריכה") { edit = v; name = v.name; plate = v.plate; code = v.code; fuel = v.fuelCode }
+                DarkButton("עריכה") { edit = v; name = v.name; plate = v.plate; code = v.code; fuel = v.fuelCode; test = v.testExpiry; ins = v.insuranceExpiry; svc = v.serviceKm?.toString() ?: "" }
+                DarkButton("יומן") { logFor = v }
                 DarkButton(if (v.active) "הוצאה משימוש" else "החזרה לשימוש", color = if (v.active) C.er else C.ok) {
                     scope.act(ctx, st, null) { Repo.saveVehicle(v, v.name, v.plate, v.code, v.fuelCode, !v.active) }
                 }
             }
         }
+    }
+    logFor?.let { VehicleLogDialog(st, it) { logFor = null } }
+}
+
+/** A date that may be in the past too (document expiry). */
+@Composable
+fun ExpiryField(label: String, value: LocalDate?, onChange: (LocalDate?) -> Unit) {
+    var pick by remember { mutableStateOf(false) }
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+        Column(Modifier.weight(1f)) { Muted(label); Text(value?.format(L.DAY) ?: "לא הוזן", color = C.ink) }
+        DarkButton("בחירה") { pick = true }
+        if (value != null) TextButton({ onChange(null) }) { Text("ניקוי", color = C.mut) }
+    }
+    if (pick) {
+        val ps = androidx.compose.material3.rememberDatePickerState(
+            initialSelectedDateMillis = (value ?: L.today()).atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli(),
+        )
+        androidx.compose.material3.DatePickerDialog(
+            onDismissRequest = { pick = false },
+            confirmButton = {
+                TextButton({
+                    ps.selectedDateMillis?.let { onChange(Instant.ofEpochMilli(it).atZone(java.time.ZoneOffset.UTC).toLocalDate()) }
+                    pick = false
+                }) { Text("אישור") }
+            },
+            dismissButton = { TextButton({ pick = false }) { Text("ביטול") } },
+        ) { androidx.compose.material3.DatePicker(ps) }
     }
 }

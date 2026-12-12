@@ -57,6 +57,46 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             }
         }
 
+        // Deadline in less than two hours: once per task.
+        val now = System.currentTimeMillis()
+        val soonTold = p.getStringSet("dlsoon", emptySet()) ?: emptySet()
+        val soon = tasks.filter { t -> t.open && t.assigneeId == me.id && t.deadlineMs?.let { it in now..(now + 2 * 3_600_000) } == true && t.id !in soonTold }
+        if (soon.isNotEmpty()) {
+            Notifier.show(applicationContext, 104, Notifier.CH_TASKS, "דד ליין מתקרב", soon.map { "• " + it.title + " – עד " + it.deadlineLabel() })
+            ed.putStringSet("dlsoon", (soonTold.filter { id -> tasks.any { it.id == id && it.open } } + soon.map { it.id }).toSet())
+        }
+
+        if (me.isStaff && LocalTime.now(L.ZONE).hour >= 8) {
+            val day = today.toString()
+            // once a day: overdue loans and vehicle papers / service
+            if (p.getString("daily", "") != day) {
+                ed.putString("daily", day)
+                val late = tasks.filter { it.outstanding.isNotEmpty() && it.loan?.due?.isBefore(today) == true }
+                if (late.isNotEmpty()) Notifier.show(applicationContext, 204, Notifier.CH_MANAGE, "ציוד מושאל באיחור",
+                    late.map { "• " + it.title + " · " + (it.loan?.name ?: "") })
+                val vs = runCatching { Repo.vehicles() }.getOrDefault(emptyList()).filter { it.active }
+                val warn = vs.flatMap { v ->
+                    listOfNotNull(
+                        v.testExpiry?.takeIf { !it.isAfter(today.plusDays(30)) }?.let { "• " + v.label + ": טסט עד " + it.format(L.DAY) },
+                        v.insuranceExpiry?.takeIf { !it.isAfter(today.plusDays(30)) }?.let { "• " + v.label + ": ביטוח עד " + it.format(L.DAY) },
+                        v.serviceKm?.let { s0 -> runCatching { Repo.lastKm(v) }.getOrNull()?.takeIf { it >= s0 - 500 }?.let { "• " + v.label + ": הגיע זמן טיפול" } },
+                    )
+                }
+                if (warn.isNotEmpty()) Notifier.show(applicationContext, 205, Notifier.CH_MANAGE, "רכבים: טסט, ביטוח וטיפולים", warn)
+            }
+            // weekly summary on Sunday morning
+            val week = today.minusDays((today.dayOfWeek.value % 7).toLong()).toString()
+            if (today.dayOfWeek == java.time.DayOfWeek.SUNDAY && p.getString("weekly", "") != week) {
+                ed.putString("weekly", week)
+                val since = now - 7L * 86_400_000
+                Notifier.show(applicationContext, 206, Notifier.CH_MANAGE, "הסיכום השבועי מוכן", listOf(
+                    "נפתחו: " + tasks.count { it.created >= since } + " · הושלמו: " + tasks.count { it.status == "done" && it.updated >= since },
+                    "פתוחות בחריגה: " + tasks.count { it.open && !it.scheduled && it.sla() == "breach" },
+                    "פירוט מלא בלשונית דוחות",
+                ))
+            }
+        }
+
         if (me.isStaff) {
             val pend = tasks.filter { it.status == "pending_approval" }
             val np = fresh("pending", pend.map { it.id })

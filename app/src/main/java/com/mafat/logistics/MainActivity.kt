@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.AccountBox
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -75,6 +76,10 @@ class St {
     var tasks by mutableStateOf(listOf<Task>())
     var intake by mutableStateOf(listOf<Intake>())
     var vehicles by mutableStateOf(listOf<Vehicle>())
+    var templates by mutableStateOf(listOf<Template>())
+    var recurring by mutableStateOf(listOf<Recurring>())
+    var km by mutableStateOf(mapOf<String, Long>())
+    private var generatedOn: java.time.LocalDate? = null
     var loading by mutableStateOf(false)
 
     suspend fun load() {
@@ -85,7 +90,32 @@ class St {
         tasks = Repo.tasks(m, doms)
         intake = if (m.isStaff) Repo.intake(m, doms) else emptyList()
         vehicles = runCatching { Repo.vehicles() }.getOrDefault(emptyList())
+        if (m.isStaff) {
+            templates = runCatching { Repo.templates() }.getOrDefault(emptyList())
+            recurring = runCatching { Repo.recurring(m, doms) }.getOrDefault(emptyList())
+            km = vehicles.filter { it.active }.mapNotNull { v -> runCatching { Repo.lastKm(v) }.getOrNull()?.let { v.id to it } }.toMap()
+            // recurring tasks for the coming week: opened by the first manager who opens the app that day
+            if (generatedOn != L.today()) {
+                generatedOn = L.today()
+                val made = runCatching { Repo.generateRecurring(recurring, doms, tasks.map { it.id }.toSet()) }.getOrDefault(0)
+                if (made > 0) { tasks = Repo.tasks(m, doms); recurring = runCatching { Repo.recurring(m, doms) }.getOrDefault(recurring) }
+            }
+        }
     }
+
+    /** Vehicle warnings: test / insurance expiring within 30 days (or expired), service due by odometer. */
+    fun vehicleAlerts(): List<String> {
+        val today = L.today()
+        return vehicles.filter { it.active }.flatMap { v ->
+            listOfNotNull(
+                v.testExpiry?.takeIf { !it.isAfter(today.plusDays(30)) }?.let { v.label + ": טסט " + (if (it.isBefore(today)) "פג ב־" else "פג ב־") + it.format(L.DAY) },
+                v.insuranceExpiry?.takeIf { !it.isAfter(today.plusDays(30)) }?.let { v.label + ": ביטוח פג ב־" + it.format(L.DAY) },
+                v.serviceKm?.let { s -> km[v.id]?.takeIf { it >= s - 500 }?.let { v.label + ": טיפול ב־$s ק\"מ (כעת $it)" } },
+            )
+        }
+    }
+    /** Loaned equipment still out, per task. */
+    fun loansOut() = tasks.filter { it.outstanding.isNotEmpty() }
 
     fun veh(id: String?) = vehicles.find { it.id == id }
     /** Living users (deleted ones stay only for names in history). */
@@ -267,6 +297,7 @@ fun MainScreen(st: St, loggedOut: () -> Unit) {
         add(Triple("tasks", "משימות", Icons.Filled.List))
         if (me.isStaff) add(Triple("staff", "משימות סגל", Icons.Filled.AccountBox))
         add(Triple("intake", "קליטה", Icons.Filled.Email))
+        if (me.isStaff) add(Triple("equipment", "ציוד מושאל", Icons.Filled.ShoppingCart))
         if (me.isStaff) add(Triple("soldiers", "חיילים", Icons.Filled.Person))
         if (me.isStaff) add(Triple("reports", "דוחות", Icons.Filled.Info))
         if (me.isSuper) add(Triple("admin", "ניהול", Icons.Filled.Build))
@@ -316,6 +347,7 @@ fun MainScreen(st: St, loggedOut: () -> Unit) {
                     "staff" -> StaffTasksScreen(st)
                     "intake" -> IntakeScreen(st)
                     "soldiers" -> SoldiersScreen(st)
+                    "equipment" -> EquipmentScreen(st)
                     "reports" -> ReportsScreen(st)
                     "admin" -> AdminScreen(st)
                 }
@@ -349,6 +381,7 @@ fun HomeScreen(st: St, go: (String) -> Unit) {
         H1("שלום, ${me.name}")
         val toMe = st.tasks.count { it.staffTask && it.open && it.assigneeId == me.id }
         if (toMe > 0) Card(onClick = { go("staff") }, accent = C.blue) { Text("יש לך $toMe משימות סגל פתוחות", color = C.blue, fontWeight = FontWeight.Medium) }
+        AlertsCard(st, go)
         Muted(dow(L.today()) + ", " + L.today().format(L.DAY), 14); Gap()
         Row {
             Kpi(open.size, "משימות פתוחות", C.gold, Modifier.weight(1f)) { go("tasks") }

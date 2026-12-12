@@ -65,6 +65,10 @@ fun TaskTags(st: St, t: Task) = FlowRow(horizontalArrangement = Arrangement.spac
     if (t.staffTask) Tag("משימת סגל", C.blue)
     st.veh(t.vehicleId)?.let { Tag("רכב: " + it.label, C.gl) }
     t.fuel?.let { Tag("דלק: " + (FUEL[it] ?: it), if (it == "low") C.wa else C.ok) }
+    if (t.checklist.isNotEmpty()) Tag("שלבים ${t.checklist.count { it.done }}/${t.checklist.size}", if (t.checklist.all { it.done }) C.ok else C.mut)
+    if (t.outstanding.isNotEmpty()) Tag("ציוד בחוץ: ${t.outstanding.size}" + (t.loan?.name?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""),
+        if (t.loan?.due?.isBefore(L.today()) == true) C.er else C.blue)
+    if (t.recurringId != null) Tag("חוזרת", C.mut)
 }
 
 /** The deadline must be after the task's start and not in the past. Null = OK. */
@@ -137,9 +141,9 @@ fun TaskActions(st: St, t: Task) {
     }
     askFuel?.let { to ->
         val v = st.veh(t.vehicleId)
-        FuelDialog(v, { askFuel = null }) { f ->
+        FuelDialog(v, { askFuel = null }) { f, km ->
             askFuel = null
-            scope.act(ctx, st, if (f == "low") "הסטטוס עודכן. נפתחה משימת השלמת דלק למחר" else "הסטטוס עודכן") { Repo.finishVehicle(t, to, f, v) }
+            scope.act(ctx, st, if (f == "low") "הסטטוס עודכן. נפתחה משימת השלמת דלק למחר" else "הסטטוס עודכן") { Repo.finishVehicle(t, to, f, v, km) }
         }
     }
     if (postpone) PostponeDialog(t, { postpone = false }) { day, reason ->
@@ -155,12 +159,12 @@ fun TaskActions(st: St, t: Task) {
 }
 
 @Composable
-fun NoteDialog(title: String, close: () -> Unit, ok: (String) -> Unit) {
+fun NoteDialog(title: String, close: () -> Unit, label: String = "נימוק", ok: (String) -> Unit) {
     var n by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = close, containerColor = C.card,
         title = { Text(title, color = C.gl, fontSize = 17.sp) },
-        text = { Field("נימוק", n, { n = it }, lines = 3) },
+        text = { Field(label, n, { n = it }, lines = 3) },
         confirmButton = { TextButton({ if (n.isNotBlank()) ok(n.trim()) }) { Text("אישור") } },
         dismissButton = { TextButton(close) { Text("ביטול") } },
     )
@@ -234,6 +238,7 @@ fun TaskDialog(st: St, t: Task, close: () -> Unit) {
                         if (ch.isEmpty()) close() else { close(); scope.act(ctx, st, "המשימה עודכנה") { Repo.editTask(t, ch) } }
                     }
                 }
+                WorkSection(st, t)
                 TaskFiles(st, t)
                 hist?.takeIf { it.isNotEmpty() }?.let { h ->
                     Gap(10); HorizontalDivider(color = C.line); Gap(6)
@@ -271,8 +276,19 @@ fun NewTaskForm(st: St, staff: Boolean = false, done: () -> Unit) {
     var dl by remember { mutableStateOf<java.time.LocalDateTime?>(null) }
     var veh by remember { mutableStateOf<String?>(null) }
     var appr by remember { mutableStateOf(false) }
+    var checks by remember { mutableStateOf("") }
+    var items by remember { mutableStateOf(listOf<Item>()) }
+    var tpl by remember { mutableStateOf<String?>(null) }
+    var saveTpl by remember { mutableStateOf(false) }
     Card {
         H2(if (staff) "משימת סגל חדשה" else "משימה חדשה")
+        if (st.templates.isNotEmpty()) Picker("מתבנית (לא חובה)", listOf<Pair<String?, String>>(null to "ללא תבנית") + st.templates.map { it.id to it.name }, tpl) { id ->
+            tpl = id
+            st.templates.find { it.id == id }?.let { x ->
+                title = x.title; desc = x.description; urg = x.urgency; appr = x.requiresApproval
+                checks = x.checklist.joinToString("\n") { it.t }; items = x.items
+            }
+        }
         Field("כותרת", title, { title = it })
         Field("פירוט (לא חובה)", desc, { desc = it }, lines = 2)
         Picker("תחום", doms.map { it.id to st.dn(it.id) }, dom) { dom = it; if (!staff) who = null; veh = null }
@@ -283,6 +299,8 @@ fun NewTaskForm(st: St, staff: Boolean = false, done: () -> Unit) {
         DateField("תאריך ביצוע", date) { date = it }
         TimeField("שעת התחלה", time) { time = it }
         DeadlineField(dl) { dl = it }
+        Field("שלבי ביצוע (שורה לכל שלב, לא חובה)", checks, { checks = it }, lines = 3)
+        ItemsEditor(items) { items = it }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { appr = !appr }) {
             Checkbox(appr, { appr = it }, colors = CheckboxDefaults.colors(checkedColor = C.gold))
             Text("נדרש אישור מנהל לסגירה", color = C.ink)
@@ -295,9 +313,15 @@ fun NewTaskForm(st: St, staff: Boolean = false, done: () -> Unit) {
             else if (st.isVehicleDom(dom) && veh == null && st.vehicles.any { it.active }) toast(ctx, "במשימת רכב יש לבחור רכב")
             else if (err != null) toast(ctx, err)
             else scope.act(ctx, st, if (date != null) "המשימה תוכננה ל־" + date!!.format(L.DAY) + (time?.let { " " + it.format(L.HM) } ?: "") else "המשימה נוצרה") {
-                Repo.createTask(title, desc, d, urg, who, appr, date, startTime = time, deadline = dl, vehicleId = veh, staffTask = staff); done()
+                Repo.createTask(title, desc, d, urg, who, appr, date, startTime = time, deadline = dl, vehicleId = veh, staffTask = staff,
+                    checklist = parseChecklist(checks), items = items); done()
             }
         }
+        DarkButton("שמירה כתבנית", Modifier.fillMaxWidth()) { if (title.isBlank()) toast(ctx, "חסרה כותרת") else saveTpl = true }
+    }
+    if (saveTpl) NoteDialog("שמירה כתבנית", { saveTpl = false }, "שם התבנית (למשל: הקמת אירוע)") { n ->
+        saveTpl = false
+        scope.act(ctx, st, "התבנית נשמרה") { Repo.saveTemplate(n, title, desc, urg, appr, parseChecklist(checks), items) }
     }
 }
 
@@ -305,6 +329,8 @@ fun NewTaskForm(st: St, staff: Boolean = false, done: () -> Unit) {
 fun TasksScreen(st0: St) {
     val me = st0.me!!
     val st = st0
+    var rec by remember { mutableStateOf(false) }
+    if (rec) { RecurringScreen(st) { rec = false }; return }
     val mine = st.tasks.filter { !it.staffTask }
     var f by remember { mutableStateOf("active") }
     var adding by remember { mutableStateOf(false) }
@@ -315,7 +341,10 @@ fun TasksScreen(st0: St) {
         H1("משימות")
         if (me.isStaff) {
             if (adding) NewTaskForm(st) { adding = false }
-            else GoldButton("+ משימה חדשה", Modifier.fillMaxWidth()) { adding = true }
+            else Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                GoldButton("+ משימה חדשה", Modifier.weight(1f)) { adding = true }
+                DarkButton("משימות חוזרות · ${st.recurring.count { it.active }}") { rec = true }
+            }
         }
         Chips {
             Chip("פעילות · ${active.size}", f == "active") { f = "active" }
