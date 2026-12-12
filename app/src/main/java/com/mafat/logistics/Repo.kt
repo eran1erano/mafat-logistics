@@ -111,14 +111,17 @@ object Repo {
     suspend fun createTask(
         title: String, description: String, domain: Domain, urgency: String, assigneeId: String?,
         requiresApproval: Boolean, startDate: LocalDate?, intakeId: String? = null, batch: WriteBatch? = null,
+        startTime: java.time.LocalTime? = null, deadline: java.time.LocalDateTime? = null,
     ): String {
+        // an hour without a date means "today at that hour"
+        val sd = startDate ?: if (startTime != null) L.today() else null
         val b = batch ?: db.batch()
         val ref = db.collection("tasks").document()
-        val a = newAudit(b, "task.create", "task", ref.id, null, mapOf("title" to title, "domain_id" to domain.id, "urgency" to urgency, "assignee_id" to assigneeId, "date" to startDate?.toString()))
+        val a = newAudit(b, "task.create", "task", ref.id, null, mapOf("title" to title, "domain_id" to domain.id, "urgency" to urgency, "assignee_id" to assigneeId, "date" to sd?.toString(), "time" to L.timeStr(startTime), "deadline" to L.dlStr(deadline)))
         b.set(ref, mapOf(
             "title" to title.trim(), "description" to description.trim(), "domainId" to domain.id, "urgency" to urgency,
             "status" to "new", "requiresApproval" to requiresApproval, "creatorId" to uid(), "assigneeId" to assigneeId,
-            "startDate" to startDate?.toString(), "note" to "", "intakeId" to intakeId,
+            "startDate" to sd?.toString(), "startTime" to L.timeStr(startTime), "deadline" to L.dlStr(deadline), "note" to "", "intakeId" to intakeId,
             "created" to FieldValue.serverTimestamp(), "updated" to FieldValue.serverTimestamp(), "lastAudit" to a,
         ) + pathFields(domain))
         if (batch == null) b.commit().await()
@@ -137,7 +140,8 @@ object Repo {
     /** Manager edit of an open task: date, assignee, urgency, approval flag, title. */
     suspend fun editTask(t: Task, changes: Map<String, Any?>) {
         val b = db.batch()
-        val before = mapOf("date" to t.startDate?.toString(), "assignee_id" to t.assigneeId, "urgency" to t.urgency, "title" to t.title)
+        val before = mapOf("date" to t.startDate?.toString(), "time" to L.timeStr(t.startTime), "deadline" to L.dlStr(t.deadline),
+            "assignee_id" to t.assigneeId, "urgency" to t.urgency, "title" to t.title)
         val a = newAudit(b, "task.update", "task", t.id, before, changes)
         b.update(db.collection("tasks").document(t.id), changes + mapOf("updated" to FieldValue.serverTimestamp(), "lastAudit" to a))
         b.commit().await()
@@ -156,9 +160,12 @@ object Repo {
         b.commit().await()
     }
 
-    suspend fun approveIntake(i: Intake, domain: Domain, urgency: String, assigneeId: String?, startDate: LocalDate?) {
+    suspend fun approveIntake(
+        i: Intake, domain: Domain, urgency: String, assigneeId: String?, startDate: LocalDate?,
+        startTime: java.time.LocalTime? = null, deadline: java.time.LocalDateTime? = null,
+    ) {
         val b = db.batch()
-        val tid = createTask(i.title, i.details, domain, urgency, assigneeId, false, startDate, i.id, b)
+        val tid = createTask(i.title, i.details, domain, urgency, assigneeId, false, startDate, i.id, b, startTime, deadline)
         val a = newAudit(b, "intake.approve", "intake", i.id, null, mapOf("task_id" to tid))
         b.update(db.collection("intake").document(i.id), mapOf("status" to "approved", "taskId" to tid, "lastAudit" to a))
         b.commit().await()

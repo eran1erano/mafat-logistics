@@ -3,6 +3,8 @@ package com.mafat.logistics
 import com.google.firebase.firestore.DocumentSnapshot
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
@@ -20,6 +22,10 @@ object L {
     val ZONE: ZoneId = ZoneId.of("Asia/Jerusalem")
     val DAY: DateTimeFormatter = DateTimeFormatter.ofPattern("dd/MM/yyyy")
     val DAY_SHORT: DateTimeFormatter = DateTimeFormatter.ofPattern("dd/MM")
+    val HM: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+    /** Stored formats: "HH:mm" and "yyyy-MM-ddTHH:mm" (matches the server rules). */
+    fun timeStr(t: LocalTime?): String? = t?.format(HM)
+    fun dlStr(d: LocalDateTime?): String? = d?.let { it.toLocalDate().toString() + "T" + it.toLocalTime().format(HM) }
     fun today(): LocalDate = LocalDate.now(ZONE)
     fun dayLabel(d: LocalDate): String = when (d) {
         today() -> "היום"
@@ -61,17 +67,27 @@ data class Task(
     val urgency: String, val status: String, val requiresApproval: Boolean,
     val creatorId: String, val assigneeId: String?, val startDate: LocalDate?,
     val note: String, val created: Long, val updated: Long, val intakeId: String?,
+    val startTime: LocalTime? = null, val deadline: LocalDateTime? = null,
 ) {
     val open get() = status in L.OPEN
 
-    /** A task whose date has not arrived yet. */
-    val scheduled get() = open && startDate != null && startDate.isAfter(L.today())
+    /** When the task becomes active: its date (and hour, if set), or 0 = right away. */
+    val startMs: Long get() = startDate?.atTime(startTime ?: LocalTime.MIDNIGHT)?.atZone(L.ZONE)?.toInstant()?.toEpochMilli() ?: 0L
+    val deadlineMs: Long? get() = deadline?.atZone(L.ZONE)?.toInstant()?.toEpochMilli()
 
-    /** SLA clock starts at the later of creation and the start of the task's date. */
+    /** A task whose date/hour has not arrived yet. */
+    val scheduled get() = open && startDate != null && startMs > System.currentTimeMillis()
+
+    /** SLA clock starts at the later of creation and the task's start; it ends at the deadline
+     *  if a manager set one, otherwise after the default hours for the urgency. */
     fun slaPct(): Int {
-        val startOfDay = startDate?.atStartOfDay(L.ZONE)?.toInstant()?.toEpochMilli() ?: 0L
-        val start = maxOf(created, startOfDay)
+        val start = maxOf(created, startMs)
         val end = if (open) System.currentTimeMillis() else updated
+        val dl = deadlineMs
+        if (dl != null) {
+            if (dl <= start) return if (end >= dl) 100 else 0
+            return if (end <= start) 0 else ((end - start) * 100.0 / (dl - start)).toInt()
+        }
         if (end <= start) return 0
         val h = L.HOURS[urgency] ?: 72
         return ((end - start) / 36000.0 / h).toInt()
@@ -83,6 +99,10 @@ data class Task(
         return when { p >= 100 -> "breach"; p >= 80 -> "warn80"; p >= 50 -> "warn50"; else -> "ok" }
     }
 
+    /** Start date + hour, for display. */
+    fun startLabel(): String = startDate?.let { L.dayLabel(it) + (startTime?.let { t -> " " + t.format(L.HM) } ?: "") } ?: "מיידי"
+    fun deadlineLabel(): String = deadline?.let { L.dayLabel(it.toLocalDate()) + " " + it.toLocalTime().format(L.HM) } ?: ""
+
     companion object {
         fun of(d: DocumentSnapshot) = Task(
             d.id, d.getString("title").orEmpty(), d.getString("description").orEmpty(), d.getString("domainId").orEmpty(),
@@ -90,6 +110,8 @@ data class Task(
             d.getString("creatorId").orEmpty(), d.getString("assigneeId"),
             d.getString("startDate")?.let { runCatching { LocalDate.parse(it) }.getOrNull() },
             d.getString("note").orEmpty(), ms(d, "created"), ms(d, "updated"), d.getString("intakeId"),
+            d.getString("startTime")?.let { runCatching { LocalTime.parse(it) }.getOrNull() },
+            d.getString("deadline")?.let { runCatching { LocalDateTime.parse(it) }.getOrNull() },
         )
     }
 }

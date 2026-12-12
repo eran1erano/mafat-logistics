@@ -317,7 +317,7 @@ fun Kpi(n: Int, label: String, c: Color, modifier: Modifier = Modifier, onClick:
 fun HomeScreen(st: St, go: (String) -> Unit) {
     val me = st.me!!
     val open = st.tasks.filter { it.open && !it.scheduled }
-    val planned = st.tasks.filter { it.scheduled }.sortedBy { it.startDate }
+    val planned = st.tasks.filter { it.scheduled }.sortedBy { it.startMs }
     Page {
         H1("שלום, ${me.name}")
         Muted(dow(L.today()) + ", " + L.today().format(L.DAY), 14); Gap()

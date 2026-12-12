@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DatePicker
@@ -31,9 +32,12 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,10 +51,14 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.ZoneOffset
 
 object C {
@@ -231,6 +239,84 @@ fun DateField(label: String, value: LocalDate?, onChange: (LocalDate?) -> Unit) 
             dismissButton = { TextButton({ pick = false }) { Text("ביטול") } },
         ) { DatePicker(st, title = { Text("תאריך ביצוע", Modifier.padding(16.dp)) }) }
     }
+}
+
+/** 24-hour clock picker in a dialog. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TimeDialog(title: String, initial: LocalTime?, close: () -> Unit, ok: (LocalTime) -> Unit) {
+    val now = LocalTime.now(L.ZONE)
+    val st = rememberTimePickerState(initial?.hour ?: now.hour, initial?.minute ?: 0, is24Hour = true)
+    AlertDialog(
+        onDismissRequest = close, containerColor = C.card,
+        title = { Text(title, color = C.gl) },
+        text = { CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) { TimePicker(st) } },
+        confirmButton = { TextButton({ ok(LocalTime.of(st.hour, st.minute)); close() }) { Text("אישור") } },
+        dismissButton = { TextButton(close) { Text("ביטול") } },
+    )
+}
+
+/** Optional hour for the task's start. Empty = from the start of the day. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun TimeField(label: String, value: LocalTime?, onChange: (LocalTime?) -> Unit) {
+    var pick by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Muted(label)
+        Text(value?.format(L.HM) ?: "ללא שעה (מתחילת היום)", color = if (value != null) C.blue else C.ink, fontWeight = FontWeight.Medium)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Chip("ללא שעה", value == null) { onChange(null) }
+            Chip("08:00", value == LocalTime.of(8, 0)) { onChange(LocalTime.of(8, 0)) }
+            Chip("12:00", value == LocalTime.of(12, 0)) { onChange(LocalTime.of(12, 0)) }
+            Chip("בחירת שעה", false) { pick = true }
+        }
+    }
+    if (pick) TimeDialog(label, value, { pick = false }) { onChange(it) }
+}
+
+/** Deadline (date + hour) — managers only. Empty = the default handling time for the urgency. */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun DeadlineField(value: LocalDateTime?, onChange: (LocalDateTime?) -> Unit) {
+    var pickDay by remember { mutableStateOf(false) }
+    var day by remember { mutableStateOf<LocalDate?>(null) }
+    val today = L.today()
+    val endOfDay = LocalTime.of(16, 0)
+    Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Muted("דד ליין (לא חובה)")
+        Text(
+            value?.let { L.dayLabel(it.toLocalDate()) + " " + it.toLocalTime().format(L.HM) + " · " + dow(it.toLocalDate()) }
+                ?: "ללא — לפי זמן הטיפול של הדחיפות",
+            color = if (value != null) C.gold else C.ink, fontWeight = FontWeight.Medium,
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Chip("ללא", value == null) { onChange(null) }
+            Chip("היום 16:00", value == today.atTime(endOfDay)) { onChange(today.atTime(endOfDay)) }
+            Chip("מחר 16:00", value == today.plusDays(1).atTime(endOfDay)) { onChange(today.plusDays(1).atTime(endOfDay)) }
+            Chip("בחירת תאריך ושעה", false) { pickDay = true }
+        }
+    }
+    if (pickDay) {
+        val st = rememberDatePickerState(
+            initialSelectedDateMillis = (value?.toLocalDate() ?: today).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(),
+            selectableDates = object : SelectableDates {
+                override fun isSelectableDate(utcTimeMillis: Long) =
+                    !Instant.ofEpochMilli(utcTimeMillis).atZone(ZoneOffset.UTC).toLocalDate().isBefore(today)
+                override fun isSelectableYear(year: Int) = year >= today.year
+            },
+        )
+        DatePickerDialog(
+            onDismissRequest = { pickDay = false },
+            confirmButton = {
+                TextButton({
+                    st.selectedDateMillis?.let { day = Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate() }
+                    pickDay = false
+                }) { Text("המשך לבחירת שעה") }
+            },
+            dismissButton = { TextButton({ pickDay = false }) { Text("ביטול") } },
+        ) { DatePicker(st, title = { Text("תאריך הדד ליין", Modifier.padding(16.dp)) }) }
+    }
+    day?.let { d -> TimeDialog("שעת הדד ליין", value?.toLocalTime() ?: endOfDay, { day = null }) { onChange(d.atTime(it)) } }
 }
 
 fun dow(d: LocalDate): String = listOf("יום שני", "יום שלישי", "יום רביעי", "יום חמישי", "יום שישי", "שבת", "יום ראשון")[d.dayOfWeek.value - 1]

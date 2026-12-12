@@ -53,14 +53,26 @@ fun urgencyColor(u: String) = when (u) { "critical" -> C.er; "urgent" -> C.wa; "
 @Composable
 fun TaskTags(st: St, t: Task) = FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
     Tag(L.URGENCY[t.urgency] ?: t.urgency, urgencyColor(t.urgency))
-    if (t.scheduled) Tag("מתוכננת · " + L.dayLabel(t.startDate!!), C.blue)
+    if (t.scheduled) Tag("מתוכננת · " + t.startLabel(), C.blue)
     else Tag(L.STATUS[t.status] ?: t.status, statusColor(t.status))
     if (t.open && !t.scheduled) when (t.sla()) {
-        "breach" -> Tag("חריגה ${t.slaPct()}%", C.er)
+        "breach" -> Tag(if (t.deadline != null) "באיחור" else "חריגה ${t.slaPct()}%", C.er)
         "warn80", "warn50" -> Tag("זמן טיפול ${t.slaPct()}%", C.wa)
         else -> Tag("תקין ${t.slaPct()}%", C.ok)
     }
-    if (!t.scheduled && t.startDate != null && t.open) Tag("תאריך: " + t.startDate.format(L.DAY_SHORT))
+    if (!t.scheduled && t.startDate != null && t.open) Tag("תאריך: " + t.startDate.format(L.DAY_SHORT) + (t.startTime?.let { " " + it.format(L.HM) } ?: ""))
+    if (t.deadline != null && t.open) Tag("דד ליין: " + t.deadlineLabel(), if (t.sla() == "breach") C.er else C.gold)
+}
+
+/** The deadline must be after the task's start and not in the past. Null = OK. */
+fun deadlineError(day: LocalDate?, time: java.time.LocalTime?, dl: java.time.LocalDateTime?): String? {
+    if (dl == null) return null
+    val start = (day ?: L.today()).atTime(time ?: java.time.LocalTime.MIDNIGHT)
+    return when {
+        dl.isBefore(java.time.LocalDateTime.now(L.ZONE)) -> "הדד ליין כבר עבר"
+        !dl.isAfter(start) -> "הדד ליין חייב להיות אחרי מועד ההתחלה"
+        else -> null
+    }
 }
 
 @Composable
@@ -148,6 +160,8 @@ fun TaskDialog(st: St, t: Task, close: () -> Unit) {
     val scope = rememberCoroutineScope()
     val canEdit = me.isStaff && t.open
     var date by remember { mutableStateOf(t.startDate) }
+    var time by remember { mutableStateOf(t.startTime) }
+    var dl by remember { mutableStateOf(t.deadline) }
     var who by remember { mutableStateOf(t.assigneeId) }
     var urg by remember { mutableStateOf(t.urgency) }
     var hist by remember { mutableStateOf<List<AuditRow>?>(null) }
@@ -161,7 +175,8 @@ fun TaskDialog(st: St, t: Task, close: () -> Unit) {
                 if (t.description.isNotBlank()) { Text(t.description, color = C.ink); Gap(6) }
                 Line("תחום", st.dn(t.domainId))
                 Line("סטטוס", L.STATUS[t.status] ?: "")
-                Line("תאריך ביצוע", t.startDate?.let { L.dayLabel(it) + " · " + dow(it) } ?: "מיידי")
+                Line("תאריך ביצוע", t.startDate?.let { t.startLabel() + " · " + dow(it) } ?: "מיידי")
+                Line("דד ליין", t.deadline?.let { t.deadlineLabel() + " · " + dow(it.toLocalDate()) } ?: "")
                 Line("מבצע", st.un(t.assigneeId).ifBlank { "ללא" })
                 Line("נוצרה", fmtTime(t.created) + (st.un(t.creatorId).takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""))
                 Line("עודכנה", fmtTime(t.updated))
@@ -171,12 +186,19 @@ fun TaskDialog(st: St, t: Task, close: () -> Unit) {
                     Gap(10); HorizontalDivider(color = C.line); Gap(6)
                     H2("עריכה")
                     DateField("תאריך ביצוע", date) { date = it }
+                    TimeField("שעת התחלה", time) { time = it }
+                    DeadlineField(dl) { dl = it }
                     Picker("דחיפות", L.URGENCY.toList(), urg) { urg = it }
                     Picker("מבצע", listOf<Pair<String?, String>>(null to "ללא") + st.assignable(st.dom(t.domainId)).map { it.id to it.name }, who) { who = it }
                     Gap(6)
                     GoldButton("שמירת שינויים", Modifier.fillMaxWidth()) {
+                        val sd = date ?: if (time != null) L.today() else null
+                        val err = deadlineError(sd, time, dl)
+                        if (err != null) { toast(ctx, err); return@GoldButton }
                         val ch = mutableMapOf<String, Any?>()
-                        if (date != t.startDate) ch["startDate"] = date?.toString()
+                        if (sd != t.startDate) ch["startDate"] = sd?.toString()
+                        if (time != t.startTime) ch["startTime"] = L.timeStr(time)
+                        if (dl != t.deadline) ch["deadline"] = L.dlStr(dl)
                         if (who != t.assigneeId) ch["assigneeId"] = who
                         if (urg != t.urgency) ch["urgency"] = urg
                         if (ch.isEmpty()) close() else { close(); scope.act(ctx, st, "המשימה עודכנה") { Repo.editTask(t, ch) } }
@@ -213,6 +235,8 @@ fun NewTaskForm(st: St, done: () -> Unit) {
     var urg by remember { mutableStateOf("normal") }
     var who by remember { mutableStateOf<String?>(null) }
     var date by remember { mutableStateOf<LocalDate?>(null) }
+    var time by remember { mutableStateOf<java.time.LocalTime?>(null) }
+    var dl by remember { mutableStateOf<java.time.LocalDateTime?>(null) }
     var appr by remember { mutableStateOf(false) }
     Card {
         H2("משימה חדשה")
@@ -222,15 +246,19 @@ fun NewTaskForm(st: St, done: () -> Unit) {
         Picker("דחיפות", L.URGENCY.toList(), urg) { urg = it }
         Picker("מבצע", listOf<Pair<String?, String>>(null to "ללא") + st.assignable(st.dom(dom)).map { it.id to it.name }, who) { who = it }
         DateField("תאריך ביצוע", date) { date = it }
+        TimeField("שעת התחלה", time) { time = it }
+        DeadlineField(dl) { dl = it }
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { appr = !appr }) {
             Checkbox(appr, { appr = it }, colors = CheckboxDefaults.colors(checkedColor = C.gold))
             Text("נדרש אישור מנהל לסגירה", color = C.ink)
         }
         GoldButton("יצירת משימה", Modifier.fillMaxWidth()) {
             val d = st.dom(dom)
+            val err = deadlineError(date ?: L.today(), time, dl)
             if (title.isBlank() || d == null) toast(ctx, "חסרים כותרת או תחום")
-            else scope.act(ctx, st, if (date != null) "המשימה תוכננה ל־" + date!!.format(L.DAY) else "המשימה נוצרה") {
-                Repo.createTask(title, desc, d, urg, who, appr, date); done()
+            else if (err != null) toast(ctx, err)
+            else scope.act(ctx, st, if (date != null) "המשימה תוכננה ל־" + date!!.format(L.DAY) + (time?.let { " " + it.format(L.HM) } ?: "") else "המשימה נוצרה") {
+                Repo.createTask(title, desc, d, urg, who, appr, date, startTime = time, deadline = dl); done()
             }
         }
     }
@@ -242,7 +270,7 @@ fun TasksScreen(st: St) {
     var f by remember { mutableStateOf("active") }
     var adding by remember { mutableStateOf(false) }
     val active = st.tasks.filter { it.open && !it.scheduled }
-    val planned = st.tasks.filter { it.scheduled }.sortedBy { it.startDate }
+    val planned = st.tasks.filter { it.scheduled }.sortedBy { it.startMs }
     val closed = st.tasks.filter { !it.open }
     Page {
         H1("משימות")
@@ -336,6 +364,8 @@ fun ApproveDialog(st: St, r: Intake, close: () -> Unit) {
     var urg by remember { mutableStateOf("normal") }
     var who by remember { mutableStateOf<String?>(null) }
     var date by remember { mutableStateOf<LocalDate?>(null) }
+    var time by remember { mutableStateOf<java.time.LocalTime?>(null) }
+    var dl by remember { mutableStateOf<java.time.LocalDateTime?>(null) }
     val d = st.dom(r.domainId)
     AlertDialog(
         onDismissRequest = close, containerColor = C.card,
@@ -346,12 +376,16 @@ fun ApproveDialog(st: St, r: Intake, close: () -> Unit) {
                 Picker("דחיפות", L.URGENCY.toList(), urg) { urg = it }
                 Picker("מבצע", listOf<Pair<String?, String>>(null to "ללא") + st.assignable(d).map { it.id to it.name }, who) { who = it }
                 DateField("תאריך ביצוע", date) { date = it }
+                TimeField("שעת התחלה", time) { time = it }
+                DeadlineField(dl) { dl = it }
             }
         },
         confirmButton = {
             TextButton({
+                val err = deadlineError(date ?: L.today(), time, dl)
+                if (err != null) { toast(ctx, err); return@TextButton }
                 close()
-                if (d != null) scope.act(ctx, st, "נוצרה משימה") { Repo.approveIntake(r, d, urg, who, date) }
+                if (d != null) scope.act(ctx, st, "נוצרה משימה") { Repo.approveIntake(r, d, urg, who, date, time, dl) }
             }) { Text("אישור") }
         },
         dismissButton = { TextButton(close) { Text("ביטול") } },

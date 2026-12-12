@@ -72,14 +72,25 @@ const task = d => {
   return {
     id: d.id, title: x.title || '', description: x.description || '', domainId: x.domainId, urgency: x.urgency || 'normal',
     status: x.status || 'new', requiresApproval: !!x.requiresApproval, creatorId: x.creatorId, assigneeId: x.assigneeId || null,
-    startDate: x.startDate || null, note: x.note || '', created: ms(x.created), updated: ms(x.updated), intakeId: x.intakeId || null,
+    startDate: x.startDate || null, startTime: x.startTime || null, deadline: x.deadline || null, note: x.note || '', created: ms(x.created), updated: ms(x.updated), intakeId: x.intakeId || null,
   };
 };
 const isOpen = t => OPEN.includes(t.status);
-const scheduled = t => isOpen(t) && t.startDate && t.startDate > today();
+// Israel local date + hour -> epoch ms (handles summer/winter time)
+function ilMs(d, hm) {
+  const g = Date.parse(d + 'T' + (hm || '00:00') + ':00Z'), x = new Date(g);
+  const off = new Date(x.toLocaleString('en-US', { timeZone: 'Asia/Jerusalem' })) - new Date(x.toLocaleString('en-US', { timeZone: 'UTC' }));
+  return g - off;
+}
+const startMs = t => t.startDate ? ilMs(t.startDate, t.startTime) : 0;
+const deadlineMs = t => t.deadline ? ilMs(t.deadline.slice(0, 10), t.deadline.slice(11, 16)) : null;
+const scheduled = t => isOpen(t) && !!t.startDate && startMs(t) > Date.now();
+const startLabel = t => t.startDate ? dayLabel(t.startDate) + (t.startTime ? ' ' + t.startTime : '') : 'מיידי';
+const dlLabel = t => t.deadline ? dayLabel(t.deadline.slice(0, 10)) + ' ' + t.deadline.slice(11, 16) : '';
+// SLA: from the task's start to its deadline if a manager set one, otherwise the default hours for the urgency
 function slaPct(t) {
-  const sod = t.startDate ? new Date(t.startDate + 'T00:00:00+02:00').getTime() : 0;
-  const start = Math.max(t.created, sod), end = isOpen(t) ? Date.now() : t.updated;
+  const start = Math.max(t.created, startMs(t)), end = isOpen(t) ? Date.now() : t.updated, dl = deadlineMs(t);
+  if (dl != null) return dl <= start ? (end >= dl ? 100 : 0) : end <= start ? 0 : Math.floor((end - start) * 100 / (dl - start));
   return end <= start ? 0 : Math.floor((end - start) / 36000 / (HRS[t.urgency] || 72));
 }
 function sla(t) {
@@ -161,11 +172,12 @@ const R = {
   },
   async createTask(f, b0) {
     const b = b0 || writeBatch(db), r = doc(collection(db, 'tasks'));
-    const a = audit(b, 'task.create', 'task', r.id, null, { title: f.title, domain_id: f.domain.id, urgency: f.urgency, assignee_id: f.assigneeId, date: f.startDate });
+    const sd = f.startDate || (f.startTime ? today() : null);
+    const a = audit(b, 'task.create', 'task', r.id, null, { title: f.title, domain_id: f.domain.id, urgency: f.urgency, assignee_id: f.assigneeId, date: sd, time: f.startTime || null, deadline: f.deadline || null });
     b.set(r, {
       title: f.title.trim(), description: (f.description || '').trim(), domainId: f.domain.id, urgency: f.urgency, status: 'new',
       requiresApproval: !!f.requiresApproval, creatorId: auth.currentUser.uid, assigneeId: f.assigneeId || null,
-      startDate: f.startDate || null, note: '', intakeId: f.intakeId || null, created: serverTimestamp(), updated: serverTimestamp(),
+      startDate: sd, startTime: f.startTime || null, deadline: f.deadline || null, note: '', intakeId: f.intakeId || null, created: serverTimestamp(), updated: serverTimestamp(),
       lastAudit: a, ...pathFields(f.domain),
     });
     if (!b0) await b.commit();
@@ -177,7 +189,7 @@ const R = {
     await b.commit();
   },
   async editTask(t, ch) {
-    const b = writeBatch(db), a = audit(b, 'task.update', 'task', t.id, { date: t.startDate, assignee_id: t.assigneeId, urgency: t.urgency }, ch);
+    const b = writeBatch(db), a = audit(b, 'task.update', 'task', t.id, { date: t.startDate, time: t.startTime, deadline: t.deadline, assignee_id: t.assigneeId, urgency: t.urgency }, ch);
     b.update(doc(db, 'tasks', t.id), { ...ch, updated: serverTimestamp(), lastAudit: a });
     await b.commit();
   },
@@ -190,9 +202,9 @@ const R = {
     });
     await b.commit();
   },
-  async approve(i, d, urgency, assigneeId, startDate) {
+  async approve(i, d, urgency, assigneeId, startDate, startTime, deadline) {
     const b = writeBatch(db);
-    const tid = await R.createTask({ title: i.title, description: i.details, domain: d, urgency, assigneeId, startDate, intakeId: i.id }, b);
+    const tid = await R.createTask({ title: i.title, description: i.details, domain: d, urgency, assigneeId, startDate, startTime, deadline, intakeId: i.id }, b);
     const a = audit(b, 'intake.approve', 'intake', i.id, null, { task_id: tid });
     b.update(doc(db, 'intake', i.id), { status: 'approved', taskId: tid, lastAudit: a });
     await b.commit();
@@ -281,11 +293,12 @@ const domOpts = list => list.map(d => [d.id, dn(d.id)]);
 
 function tags(t) {
   let h = tg(t.urgency === 'critical' ? 'e' : t.urgency === 'urgent' ? 'w' : '', UR[t.urgency]);
-  h += ' ' + (scheduled(t) ? tg('b', 'מתוכננת · ' + dayLabel(t.startDate)) : tg(t.status === 'done' ? 'o' : t.status === 'pending_approval' ? 'w' : ['returned', 'rejected'].includes(t.status) ? 'e' : '', ST[t.status]));
+  h += ' ' + (scheduled(t) ? tg('b', 'מתוכננת · ' + startLabel(t)) : tg(t.status === 'done' ? 'o' : t.status === 'pending_approval' ? 'w' : ['returned', 'rejected'].includes(t.status) ? 'e' : '', ST[t.status]));
   if (isOpen(t) && !scheduled(t)) {
     const s = sla(t), p = slaPct(t);
-    h += ' ' + (s === 'breach' ? tg('e', 'חריגה ' + p + '%') : s.startsWith('warn') ? tg('w', 'זמן טיפול ' + p + '%') : tg('o', 'תקין ' + p + '%'));
+    h += ' ' + (s === 'breach' ? tg('e', t.deadline ? 'באיחור' : 'חריגה ' + p + '%') : s.startsWith('warn') ? tg('w', 'זמן טיפול ' + p + '%') : tg('o', 'תקין ' + p + '%'));
   }
+  if (t.deadline && isOpen(t)) h += ' ' + tg(sla(t) === 'breach' ? 'e' : 'w', 'דד ליין: ' + dlLabel(t));
   return h;
 }
 function actions(t) {
@@ -318,6 +331,18 @@ window.setDate = (id, v) => {
   el.parentElement.querySelectorAll('.dq .fc').forEach((b, i) => b.classList.toggle('on', [ '', addDays(t, 1), addDays(t, 7)][i] === v));
 };
 const dateVal = id => { const v = $('#' + id).value; return v && v > today() ? v : null; };
+// optional start hour and (managers only) deadline
+const timeField = (id, cur) => `<label>שעת התחלה (לא חובה)</label><input type="time" id="${id}" value="${cur || ''}">`;
+const dlField = (id, cur) => `<label>דד ליין (לא חובה)</label><input type="datetime-local" id="${id}" min="${today()}T00:00" value="${cur || ''}">`;
+const timeVal = id => { const v = $('#' + id).value; return /^\d{2}:\d{2}$/.test(v) ? v : null; };
+const dlVal = id => { const v = $('#' + id).value.slice(0, 16); return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(v) ? v : null; };
+function dlErr(sd, st, dl) {
+  if (!dl) return null;
+  const d = ilMs(dl.slice(0, 10), dl.slice(11, 16));
+  if (d < Date.now()) return 'הדד ליין כבר עבר';
+  if (d <= ilMs(sd || today(), st)) return 'הדד ליין חייב להיות אחרי מועד ההתחלה';
+  return null;
+}
 
 function dialog(html) { const d = $('#dlg'); d.innerHTML = html + `<div style="margin-top:12px"><button class="btn" data-on="closeDlg">סגירה</button></div>`; d.showModal(); }
 const closeDlg = () => $('#dlg').close();
@@ -363,7 +388,7 @@ window.logout = async () => { await R.logout(); S.me = null; login(false); };
 const kpi = (n, l, c, v) => `<div class="card kpi ${c}" data-on="go|${v}" style="cursor:pointer"><b>${n}</b><span class="m">${l}</span></div>`;
 const V = {
   home() {
-    const open = S.tasks.filter(t => isOpen(t) && !scheduled(t)), planned = S.tasks.filter(scheduled).sort((a, b) => a.startDate.localeCompare(b.startDate));
+    const open = S.tasks.filter(t => isOpen(t) && !scheduled(t)), planned = S.tasks.filter(scheduled).sort((a, b) => startMs(a) - startMs(b));
     $('#main').innerHTML = `<h1>שלום, ${esc(S.me.name)}</h1><p class="m">${dowOf(today())}, ${fmtDay(today())}</p>
     <div class="g k">${kpi(open.length, 'משימות פתוחות', '', 'tasks')}${kpi(open.filter(t => ['urgent', 'critical'].includes(t.urgency)).length, 'דחופות', 'w', 'tasks')}
     ${kpi(open.filter(t => sla(t) === 'breach').length, 'חריגות זמן טיפול', 'e', 'tasks')}${kpi(planned.length, 'מתוכננות', 'b', 'tasks')}
@@ -372,7 +397,7 @@ const V = {
     ${planned.length ? '<h2 style="margin-top:16px">מתוכננות בקרוב</h2>' + taskList(planned.slice(0, 5)) : ''}`;
   },
   tasks() {
-    const active = S.tasks.filter(t => isOpen(t) && !scheduled(t)), planned = S.tasks.filter(scheduled).sort((a, b) => a.startDate.localeCompare(b.startDate)), closed = S.tasks.filter(t => !isOpen(t));
+    const active = S.tasks.filter(t => isOpen(t) && !scheduled(t)), planned = S.tasks.filter(scheduled).sort((a, b) => startMs(a) - startMs(b)), closed = S.tasks.filter(t => !isOpen(t));
     const fc = (k, l) => `<button class="fc ${S.f === k ? 'on' : ''}" data-on="setF|${k}">${l}</button>`;
     let list;
     if (S.f === 'planned') {
@@ -385,7 +410,7 @@ const V = {
     const doms = myDoms();
     const form = !isStaff() ? '' : S.adding ? card(`<h2>משימה חדשה</h2><label>כותרת</label><input id="nt"><label>פירוט (לא חובה)</label><textarea id="ndesc" rows="2"></textarea>
       <div class="g c2"><div><label>תחום</label>${sel('nd', domOpts(doms), doms[0]?.id)}</div><div><label>דחיפות</label>${sel('nu', Object.entries(UR), 'normal')}</div>
-      <div><label>מבצע</label><span id="naw">${sel('na', [['', 'ללא'], ...assignable(doms[0]).map(u => [u.id, u.name])], '')}</span></div><div>${dateField('ndate', null)}</div></div>
+      <div><label>מבצע</label><span id="naw">${sel('na', [['', 'ללא'], ...assignable(doms[0]).map(u => [u.id, u.name])], '')}</span></div><div>${dateField('ndate', null)}</div><div>${timeField('ntime', null)}</div><div>${dlField('ndl', null)}</div></div>
       <label><input type="checkbox" id="nr" style="width:auto"> נדרש אישור מנהל לסגירה</label><button class="btn p" data-on="newTask">יצירת משימה</button> <button class="btn" data-on="S_adding|false">ביטול</button>`)
       : `<button class="btn p" data-on="S_adding|true">+ משימה חדשה</button>`;
     $('#main').innerHTML = `<h1>משימות</h1>${form}<div class="fcs">${fc('active', 'פעילות · ' + active.length)}${fc('planned', 'מתוכננות · ' + planned.length)}${fc('closed', 'סגורות · ' + closed.length)}${fc('all', 'הכל · ' + S.tasks.length)}</div>${list}`;
@@ -463,19 +488,20 @@ Object.assign(window, {
   newTask() {
     const d = dom($('#nd')?.value), title = $('#nt').value;
     if (!title.trim() || !d) return say('חסרים כותרת או תחום');
-    const sd = dateVal('ndate');
+    const sd = dateVal('ndate'), st = timeVal('ntime'), dl = dlVal('ndl'), e = dlErr(sd, st, dl);
+    if (e) return say(e);
     act(async () => {
-      await R.createTask({ title, description: $('#ndesc').value, domain: d, urgency: $('#nu').value, assigneeId: $('#na').value || null, requiresApproval: $('#nr').checked, startDate: sd });
+      await R.createTask({ title, description: $('#ndesc').value, domain: d, urgency: $('#nu').value, assigneeId: $('#na').value || null, requiresApproval: $('#nr').checked, startDate: sd, startTime: st, deadline: dl });
       S.adding = false;
-    }, sd ? 'המשימה תוכננה ל־' + fmtDay(sd) : 'המשימה נוצרה');
+    }, sd ? 'המשימה תוכננה ל־' + fmtDay(sd) + (st ? ' ' + st : '') : 'המשימה נוצרה');
   },
   async openTask(id) {
     const t = S.tasks.find(x => x.id === id), can = isStaff() && isOpen(t);
     const line = (k, v) => v ? `<p><span class="m">${k}:</span> ${esc(v)}</p>` : '';
     dialog(`<h2>${esc(t.title)}</h2>${tags(t)}${t.description ? `<p>${esc(t.description)}</p>` : ''}
-      ${line('תחום', dn(t.domainId))}${line('תאריך ביצוע', t.startDate ? dayLabel(t.startDate) + ' · ' + dowOf(t.startDate) : 'מיידי')}${line('מבצע', un(t.assigneeId) || 'ללא')}
+      ${line('תחום', dn(t.domainId))}${line('תאריך ביצוע', t.startDate ? startLabel(t) + ' · ' + dowOf(t.startDate) : 'מיידי')}${line('דד ליין', dlLabel(t))}${line('מבצע', un(t.assigneeId) || 'ללא')}
       ${line('נוצרה', fmtTime(t.created) + (un(t.creatorId) ? ' · ' + un(t.creatorId) : ''))}${line('עודכנה', fmtTime(t.updated))}${line('נדרש אישור מנהל', t.requiresApproval ? 'כן' : '')}${line('נימוק אחרון', t.note)}
-      ${can ? `<hr style="border-color:var(--line)"><h2>עריכה</h2>${dateField('edate', t.startDate)}<label>דחיפות</label>${sel('eu', Object.entries(UR), t.urgency)}
+      ${can ? `<hr style="border-color:var(--line)"><h2>עריכה</h2>${dateField('edate', t.startDate)}${timeField('etime', t.startTime)}${dlField('edl', t.deadline)}<label>דחיפות</label>${sel('eu', Object.entries(UR), t.urgency)}
       <label>מבצע</label>${sel('ea', [['', 'ללא'], ...assignable(dom(t.domainId)).map(u => [u.id, u.name])], t.assigneeId || '')}<button class="btn p" data-on="saveTask|${t.id}">שמירת שינויים</button>` : ''}
       <div id="hist"></div>`);
     if (isStaff()) {
@@ -486,8 +512,12 @@ Object.assign(window, {
     }
   },
   saveTask(id) {
-    const t = S.tasks.find(x => x.id === id), ch = {}, d = dateVal('edate'), a = $('#ea').value || null, u = $('#eu').value;
+    const t = S.tasks.find(x => x.id === id), ch = {}, st = timeVal('etime'), dl = dlVal('edl'), a = $('#ea').value || null, u = $('#eu').value;
+    const d = dateVal('edate') || (st ? today() : null), e = dlErr(d, st, dl);
+    if (e) return say(e);
     if (d !== t.startDate) ch.startDate = d;
+    if (st !== t.startTime) ch.startTime = st;
+    if (dl !== t.deadline) ch.deadline = dl;
     if (a !== t.assigneeId) ch.assigneeId = a;
     if (u !== t.urgency) ch.urgency = u;
     closeDlg(); if (Object.keys(ch).length) act(() => R.editTask(t, ch), 'המשימה עודכנה');
@@ -499,11 +529,13 @@ Object.assign(window, {
   },
   apDlg(id) {
     const r = S.intake.find(x => x.id === id), d = dom(r.domainId);
-    dialog(`<h2>הפיכה למשימה</h2><b>${esc(r.title)}</b><label>דחיפות</label>${sel('au', Object.entries(UR), 'normal')}<label>מבצע</label>${sel('aa', [['', 'ללא'], ...assignable(d).map(u => [u.id, u.name])], '')}${dateField('adate', null)}<button class="btn p" data-on="apGo|${id}">אישור</button>`);
+    dialog(`<h2>הפיכה למשימה</h2><b>${esc(r.title)}</b><label>דחיפות</label>${sel('au', Object.entries(UR), 'normal')}<label>מבצע</label>${sel('aa', [['', 'ללא'], ...assignable(d).map(u => [u.id, u.name])], '')}${dateField('adate', null)}${timeField('atime', null)}${dlField('adl', null)}<button class="btn p" data-on="apGo|${id}">אישור</button>`);
   },
   apGo(id) {
     const r = S.intake.find(x => x.id === id), d = dom(r.domainId), u = $('#au').value, a = $('#aa').value || null, sd = dateVal('adate');
-    closeDlg(); if (d) act(() => R.approve(r, d, u, a, sd), 'נוצרה משימה');
+    const st = timeVal('atime'), dl = dlVal('adl'), e = dlErr(sd, st, dl);
+    if (e) return say(e);
+    closeDlg(); if (d) act(() => R.approve(r, d, u, a, sd, st, dl), 'נוצרה משימה');
   },
   rj(id) { dialog(`<h2>נימוק דחייה (חובה)</h2><textarea id="rn" rows="3"></textarea><button class="btn p" data-on="rjGo|${id}">דחייה</button>`); },
   rjGo(id) { const n = $('#rn').value.trim(); if (!n) return say('נדרש נימוק'); closeDlg(); act(() => R.reject(S.intake.find(x => x.id === id), n), 'הבקשה נדחתה'); },

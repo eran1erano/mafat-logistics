@@ -131,6 +131,8 @@ test('soldier cannot touch someone else\'s task or change other fields', async (
   await assertFails(audited('sol1', 'task', 'tasks/t1', { status: 'in_progress', title: 'hacked', updated: serverTimestamp() }));
   await assertFails(audited('sol1', 'task', 'tasks/t1', { status: 'in_progress', assigneeId: 'sol2', updated: serverTimestamp() }));
   await assertFails(audited('sol1', 'task', 'tasks/t1', { status: 'in_progress', startDate: '2030-01-01', updated: serverTimestamp() }));
+  await assertFails(audited('sol1', 'task', 'tasks/t1', { status: 'in_progress', deadline: '2030-01-01T12:00', updated: serverTimestamp() }));
+  await assertFails(audited('sol1', 'task', 'tasks/t1', { status: 'in_progress', startTime: '08:00', updated: serverTimestamp() }));
 });
 test('soldier cannot create tasks or raise his own role', async () => {
   await assertFails(audited('sol1', 'task', 'tasks/nx', newTask('d1a', 'sol1', { creatorId: 'sol1' }), 'set'));
@@ -197,6 +199,14 @@ test('manager can reschedule an open task in scope', async () => {
   await assertSucceeds(audited('mgr', 'task', 'tasks/t1', { startDate: '2027-02-01', updated: serverTimestamp() }));
   await assertFails(audited('mgr', 'task', 'tasks/t1', { domainId: 'd2', updated: serverTimestamp() }));
   await assertFails(audited('mgr', 'task', 'tasks/t1', { creatorId: 'admin', updated: serverTimestamp() }));
+});
+test('manager sets start time and deadline; bad formats are refused', async () => {
+  await assertSucceeds(audited('mgr', 'task', 'tasks/n9', newTask('d1a', 'sol1', { startDate: '2027-01-15', startTime: '08:30', deadline: '2027-01-16T14:00' }), 'set'));
+  await assertFails(audited('mgr', 'task', 'tasks/n10', newTask('d1a', null, { startTime: '25:00' }), 'set'));
+  await assertFails(audited('mgr', 'task', 'tasks/n11', newTask('d1a', null, { deadline: 'tomorrow' }), 'set'));
+  await assertSucceeds(audited('mgr', 'task', 'tasks/t1', { deadline: '2027-02-01T16:00', startTime: '09:00', updated: serverTimestamp() }));
+  await assertSucceeds(audited('mgr', 'task', 'tasks/t1', { deadline: null, updated: serverTimestamp() }));
+  await assertFails(audited('mgr', 'task', 'tasks/t1', { deadline: 12, updated: serverTimestamp() }));
 });
 test('manager cannot manage users or domains, nor approve intake outside scope', async () => {
   await assertFails(audited('mgr', 'user', 'users/sol1', { role: 'domain_manager' }));
