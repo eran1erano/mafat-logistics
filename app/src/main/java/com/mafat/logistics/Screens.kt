@@ -259,6 +259,7 @@ fun actionName(a: String) = mapOf(
     "user.create" to "יצירת משתמש", "user.update" to "עדכון משתמש", "domain.create" to "יצירת תחום",
     "domain.update" to "עדכון תחום", "user.replace" to "החלפת חשבון", "login" to "כניסה", "logout" to "יציאה", "password.change" to "החלפת סיסמה",
     "task.file" to "צירוף תמונה", "user.photo" to "תמונת פרופיל", "user.delete" to "מחיקת משתמש", "vehicle.create" to "הוספת רכב", "vehicle.update" to "עדכון רכב",
+    "task.work" to "עדכון שלבים / ציוד", "template.create" to "שמירת תבנית", "recurring.create" to "כלל חוזר חדש", "recurring.update" to "עדכון כלל חוזר", "recurring.generate" to "פתיחת משימות חוזרות", "vehicle.log" to "רישום ביומן רכב",
 )[a] ?: a
 
 @Composable

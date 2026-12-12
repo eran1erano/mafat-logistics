@@ -34,6 +34,7 @@ const ACT = {
   'intake.approve': 'אישור בקשה', 'intake.reject': 'דחיית בקשה', 'user.create': 'יצירת משתמש', 'user.update': 'עדכון משתמש',
   'domain.create': 'יצירת תחום', 'domain.update': 'עדכון תחום', 'user.replace': 'החלפת חשבון', login: 'כניסה', logout: 'יציאה', 'password.change': 'החלפת סיסמה',
   'task.file': 'צירוף תמונה', 'user.photo': 'תמונת פרופיל', 'user.delete': 'מחיקת משתמש', 'vehicle.create': 'הוספת רכב', 'vehicle.update': 'עדכון רכב',
+  'task.work': 'עדכון שלבים / ציוד', 'template.create': 'שמירת תבנית', 'recurring.create': 'כלל חוזר חדש', 'recurring.update': 'עדכון כלל חוזר', 'recurring.generate': 'פתיחת משימות חוזרות', 'vehicle.log': 'רישום ביומן רכב',
 };
 const FUEL = { ok: 'מעל חצי מיכל', refueled: 'תודלק', low: 'חסר דלק' };
 const DOW = ['יום ראשון', 'יום שני', 'יום שלישי', 'יום רביעי', 'יום חמישי', 'יום שישי', 'שבת'];
@@ -76,10 +77,16 @@ const task = d => {
     id: d.id, title: x.title || '', description: x.description || '', domainId: x.domainId, urgency: x.urgency || 'normal',
     status: x.status || 'new', requiresApproval: !!x.requiresApproval, creatorId: x.creatorId, assigneeId: x.assigneeId || null,
     startDate: x.startDate || null, startTime: x.startTime || null, deadline: x.deadline || null, note: x.note || '',
-    vehicleId: x.vehicleId || null, fuel: x.fuel || null, staffTask: !!x.staffTask, fuelFor: x.fuelFor || null, p: [x.p0, x.p1, x.p2, x.p3], created: ms(x.created), updated: ms(x.updated), intakeId: x.intakeId || null,
+    vehicleId: x.vehicleId || null, fuel: x.fuel || null, staffTask: !!x.staffTask, fuelFor: x.fuelFor || null, p: [x.p0, x.p1, x.p2, x.p3],
+    checklist: x.checklist || [], items: x.items || [], loan: x.loan || null, recurringId: x.recurringId || null, created: ms(x.created), updated: ms(x.updated), intakeId: x.intakeId || null,
   };
 };
 const isOpen = t => OPEN.includes(t.status);
+const outstanding = t => (t.items || []).filter(i => i.kind === 'loan' && !i.returned);
+const nowStr = () => today() + 'T' + new Date().toLocaleTimeString('en-GB', { timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit' });
+const fmtStamp = s => s ? fmtDay(s.slice(0, 10)) + ' ' + s.slice(11, 16) : '';
+const DOWS = ['ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת'];
+const LOGT = { km: "קילומטראז'", service: 'טיפול', note: 'הערה' };
 // Israel local date + hour -> epoch ms (handles summer/winter time)
 function ilMs(d, hm) {
   const g = Date.parse(d + 'T' + (hm || '00:00') + ':00Z'), x = new Date(g);
@@ -104,7 +111,7 @@ function sla(t) {
 }
 
 // ---------------------------------------------------------------- state
-const S = { me: null, doms: [], users: [], tasks: [], intake: [], vehicles: [], view: 'home', f: 'active', sf: 'all', sr: 'all', stf: 'toMe', sub: 'users', adding: false, rf: {} };
+const S = { me: null, doms: [], users: [], tasks: [], intake: [], vehicles: [], templates: [], recurring: [], km: {}, items: [], ef: 'out', view: 'home', f: 'active', sf: 'all', sr: 'all', stf: 'toMe', sub: 'users', adding: false, rf: {} };
 const dom = id => S.doms.find(d => d.id === id);
 const dn = id => { const d = dom(id); return d ? d.path.map(p => dom(p)?.name).filter(Boolean).join(' › ') : ''; };
 const un = id => { if (!id) return ''; if (id === S.me?.id) return S.me.name; const u = S.users.find(u => u.id === id); return u ? u.name + (u.deleted ? ' (נמחק)' : '') : ''; };
@@ -144,6 +151,30 @@ async function load() {
   S.intake = !isStaff() ? [] : uniq(isSuper() ? (await getDocs(ci)).docs : await scoped(ci))
     .map(d => ({ id: d.id, ...d.data(), created: ms(d.data().created) })).sort((a, b) => b.created - a.created);
   try { S.vehicles = (await getDocs(collection(db, 'vehicles'))).docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.name.localeCompare(b.name, 'he')); } catch (e) { S.vehicles = []; }
+  if (isStaff()) {
+    try { S.templates = (await getDocs(collection(db, 'templates'))).docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.name.localeCompare(b.name, 'he')); } catch (e) { S.templates = []; }
+    try { S.recurring = uniq(isSuper() ? (await getDocs(collection(db, 'recurring'))).docs : await scoped(collection(db, 'recurring'))).map(d => ({ id: d.id, ...d.data() })); } catch (e) { S.recurring = []; }
+    S.km = {};
+    for (const v of S.vehicles.filter(v => v.active !== false)) {
+      try { const l = (await getDocs(query(collection(db, 'vehicles', v.id, 'log'), where('type', '==', 'km')))).docs.map(d => d.data()).sort((a, b) => ms(b.created) - ms(a.created)); if (l[0]) S.km[v.id] = l[0].km; } catch (e) { }
+    }
+    // recurring tasks for the coming week, opened by the first manager who opens the app that day
+    if (S.genOn !== today()) {
+      S.genOn = today();
+      let made = 0; try { made = await R.generate(); } catch (e) { }
+      if (made) return load();
+    }
+  }
+}
+const recDue = (r, d) => r.freq === 'daily' ? true : r.freq === 'weekly' ? (r.days || []).includes(new Date(d + 'T12:00:00Z').getUTCDay()) : (r.days || []).includes(+d.slice(8, 10));
+const recLabel = r => (r.freq === 'daily' ? 'כל יום' : r.freq === 'weekly' ? 'כל שבוע: ' + [...(r.days || [])].sort().map(i => DOWS[i]).join(', ') : 'כל חודש ב־' + [...(r.days || [])].sort((a, b) => a - b).join(', ')) + (r.startTime ? ' · ' + r.startTime : '');
+function vehicleAlerts() {
+  const lim = addDays(today(), 30), t = today();
+  return S.vehicles.filter(v => v.active !== false).flatMap(v => [
+    v.testExpiry && v.testExpiry <= lim ? vLabel(v) + ': טסט ' + (v.testExpiry < t ? 'פג ב־' : 'עד ') + fmtDay(v.testExpiry) : null,
+    v.insuranceExpiry && v.insuranceExpiry <= lim ? vLabel(v) + ': ביטוח ' + (v.insuranceExpiry < t ? 'פג ב־' : 'עד ') + fmtDay(v.insuranceExpiry) : null,
+    v.serviceKm && S.km[v.id] >= v.serviceKm - 500 ? vLabel(v) + ': טיפול ב־' + v.serviceKm + ' ק"מ (כעת ' + S.km[v.id] + ')' : null,
+  ].filter(Boolean));
 }
 const uniq = docs => [...new Map(docs.map(d => [d.id, d])).values()];
 // Query shape the rules can check: one query per manager domain, on that domain's level.
@@ -186,14 +217,15 @@ const R = {
     for (const n of ['רכב ותחבורה', 'מחסנים', 'אירועים', 'הסעדה']) await R.createDomain(n, null);
   },
   async createTask(f, b0) {
-    const b = b0 || writeBatch(db), r = doc(collection(db, 'tasks'));
+    const b = b0 || writeBatch(db), r = f.id ? doc(db, 'tasks', f.id) : doc(collection(db, 'tasks'));
     const sd = f.startDate || (f.startTime ? today() : null);
     const a = audit(b, 'task.create', 'task', r.id, null, { title: f.title, domain_id: f.domain.id, urgency: f.urgency, assignee_id: f.assigneeId, date: sd, time: f.startTime || null, deadline: f.deadline || null });
     b.set(r, {
       title: f.title.trim(), description: (f.description || '').trim(), domainId: f.domain.id, urgency: f.urgency, status: 'new',
       requiresApproval: !!f.requiresApproval, creatorId: auth.currentUser.uid, assigneeId: f.assigneeId || null,
       startDate: sd, startTime: f.startTime || null, deadline: f.deadline || null,
-      vehicleId: f.vehicleId || null, staffTask: !!f.staffTask, note: '', intakeId: f.intakeId || null, created: serverTimestamp(), updated: serverTimestamp(),
+      vehicleId: f.vehicleId || null, staffTask: !!f.staffTask, note: '',
+      checklist: f.checklist || [], items: f.items || [], loan: f.loan || null, recurringId: f.recurringId || null, intakeId: f.intakeId || null, created: serverTimestamp(), updated: serverTimestamp(),
       lastAudit: a, ...pathFields(f.domain),
     });
     if (!b0) await b.commit();
@@ -274,6 +306,50 @@ const R = {
     b.update(doc(db, 'domains', d.id), { ...ch, lastAudit: a });
     await b.commit();
   },
+  // checklist ticks, equipment, loan record and returns — by the assignee or a manager
+  async saveWork(t, ch, what) {
+    const b = writeBatch(db), a = audit(b, 'task.work', 'task', t.id, null, { what });
+    b.update(doc(db, 'tasks', t.id), { checklist: ch.checklist ?? t.checklist, items: ch.items ?? t.items, loan: ch.loan === undefined ? t.loan : ch.loan, updated: serverTimestamp(), lastAudit: a });
+    await b.commit();
+  },
+  async saveTemplate(f) {
+    const b = writeBatch(db), r = doc(collection(db, 'templates')), a = audit(b, 'template.create', 'template', r.id, null, { name: f.name });
+    b.set(r, { ...f, items: f.items.map(i => ({ name: i.name, qty: i.qty, kind: i.kind, returned: false, returnedAt: null, returnedBy: null })), createdBy: auth.currentUser.uid, lastAudit: a });
+    await b.commit();
+  },
+  async saveRecurring(r, f, d) {
+    const b = writeBatch(db), ref = r ? doc(db, 'recurring', r.id) : doc(collection(db, 'recurring'));
+    const a = audit(b, r ? 'recurring.update' : 'recurring.create', 'recurring', ref.id, null, { title: f.title, freq: f.freq, active: f.active });
+    b.set(ref, { createdBy: r?.createdBy || auth.currentUser.uid, lastGen: r?.lastGen || null, ...f, domainId: d.id, lastAudit: a, ...pathFields(d) });
+    await b.commit();
+  },
+  // opens the tasks of every active rule for the coming week; fixed ids (rule + date) prevent duplicates
+  async generate() {
+    const t0 = today(), until = addDays(t0, 6), have = new Set(S.tasks.map(t => t.id));
+    let made = 0;
+    for (const r of S.recurring.filter(r => r.active)) {
+      let day = r.lastGen && r.lastGen >= t0 ? addDays(r.lastGen, 1) : t0;
+      const d = dom(r.domainId); if (!d || day > until) continue;
+      const b = writeBatch(db);
+      for (; day <= until; day = addDays(day, 1)) {
+        const id = 'rec_' + r.id + '_' + day;
+        if (!recDue(r, day) || have.has(id)) continue;
+        await R.createTask({ id, title: r.title, description: r.description, domain: d, urgency: r.urgency, assigneeId: r.assigneeId, requiresApproval: r.requiresApproval,
+          startDate: day, startTime: r.startTime, vehicleId: r.vehicleId, checklist: (r.checklist || []).map(c => ({ t: c.t, done: false })), recurringId: r.id }, b);
+        made++;
+      }
+      const a = audit(b, 'recurring.generate', 'recurring', r.id, r.lastGen, until);
+      b.update(doc(db, 'recurring', r.id), { lastGen: until, lastAudit: a });
+      try { await b.commit(); } catch (e) { }
+    }
+    return made;
+  },
+  async vehicleLog(v) { return (await getDocs(collection(db, 'vehicles', v.id, 'log'))).docs.map(d => ({ id: d.id, ...d.data(), created: ms(d.data().created) })).sort((a, b) => b.created - a.created); },
+  addLogTo(b, vid, type, km, note, taskId) {
+    const r = doc(collection(db, 'vehicles', vid, 'log')), a = audit(b, 'vehicle.log', 'vehicle', vid, null, { type, km, note });
+    b.set(r, { type, km: km ?? null, date: today(), note: (note || '').slice(0, 500), by: auth.currentUser.uid, created: serverTimestamp(), taskId: taskId || null, lastAudit: a });
+  },
+  async addLog(v, type, km, note) { const b = writeBatch(db); R.addLogTo(b, v.id, type, km, note, null); await b.commit(); },
   async saveVehicle(v, f) {
     const b = writeBatch(db), r = v ? doc(db, 'vehicles', v.id) : doc(collection(db, 'vehicles'));
     const a = audit(b, v ? 'vehicle.update' : 'vehicle.create', 'vehicle', r.id, v ? { name: v.name, plate: v.plate, active: v.active } : null, f);
@@ -305,8 +381,9 @@ const R = {
     await b.commit();
   },
   // end of a vehicle task: fuel report; "low" opens a refuel task for tomorrow in the same batch
-  async finishVehicle(t, to, fuel) {
+  async finishVehicle(t, to, fuel, km) {
     const b = writeBatch(db), a = audit(b, 'task.status', 'task', t.id, t.status, { to, fuel });
+    if (km != null && t.vehicleId) R.addLogTo(b, t.vehicleId, 'km', km, 'בסיום משימה: ' + t.title, t.id);
     b.update(doc(db, 'tasks', t.id), { status: to, fuel, updated: serverTimestamp(), lastAudit: a });
     if (fuel === 'low') {
       const id = 'fuel_' + t.id, v = veh(t.vehicleId), a2 = audit(b, 'task.create', 'task', id, null, { auto: 'fuel', for: t.id });
@@ -373,6 +450,9 @@ function tags(t) {
   if (t.staffTask) h += ' ' + tg('b', 'משימת סגל');
   if (veh(t.vehicleId)) h += ' ' + tg('', 'רכב: ' + vLabel(veh(t.vehicleId)));
   if (t.fuel) h += ' ' + tg(t.fuel === 'low' ? 'w' : 'o', 'דלק: ' + FUEL[t.fuel]);
+  if (t.checklist.length) h += ' ' + tg(t.checklist.every(c => c.done) ? 'o' : '', 'שלבים ' + t.checklist.filter(c => c.done).length + '/' + t.checklist.length);
+  if (outstanding(t).length) h += ' ' + tg(t.loan?.due && t.loan.due < today() ? 'e' : 'b', 'ציוד בחוץ: ' + outstanding(t).length + (t.loan?.name ? ' · ' + t.loan.name : ''));
+  if (t.recurringId) h += ' ' + tg('', 'חוזרת');
   return h;
 }
 function actions(t) {
@@ -431,6 +511,32 @@ const vehInfo = v => v ? `<div class="card" style="background:#1B1A14"><b style=
 const avatar = (u, n = 40) => u?.photo ? `<img src="${esc(u.photo)}" alt="" class="av" style="width:${n}px;height:${n}px">`
   : `<span class="av" style="width:${n}px;height:${n}px;font-size:${Math.round(n / 2.6)}px">${esc((u?.name || '?').split(' ').filter(Boolean).slice(0, 2).map(x => x[0]).join(''))}</span>`;
 
+// checklist, equipment and loan inside a task
+function workHtml(t) {
+  const can = (t.assigneeId === S.me.id || canManage(t)) && !['rejected', 'cancelled'].includes(t.status);
+  let h = '';
+  if (t.checklist.length) h += `<hr style="border-color:var(--line)"><h2>שלבי ביצוע · ${t.checklist.filter(c => c.done).length}/${t.checklist.length}</h2>` +
+    t.checklist.map((c, i) => `<label class="rad"><input type="checkbox" ${c.done ? 'checked' : ''} ${can ? `data-on="ckTgl|${t.id}|${i}"` : 'disabled'}> <span style="${c.done ? 'color:var(--mut)' : ''}">${esc(c.t)}</span></label>`).join('');
+  if (t.items.length || can) {
+    h += `<hr style="border-color:var(--line)"><h2>ציוד</h2>` + (t.items.length ? '' : '<p class="m">לא נופק ציוד.</p>') + t.items.map((it, i) => `<div style="display:flex;align-items:center;gap:8px;margin:4px 0"><div style="flex:1"><b>${esc(it.qty + ' × ' + it.name)}</b><br><span class="m" style="font-size:12px">${it.kind === 'loan' ? (it.returned ? 'הוחזר ' + fmtStamp(it.returnedAt) + (un(it.returnedBy) ? ' · ' + esc(un(it.returnedBy)) : '') : 'מושאל – טרם הוחזר') : 'חד פעמי – ללא החזרה'}</span></div>
+      ${it.kind === 'loan' ? `<label class="rad" style="color:${it.returned ? '#6DBF98' : '#EBC25E'}"><input type="checkbox" ${it.returned ? 'checked' : ''} ${can ? `data-on="retTgl|${t.id}|${i}"` : 'disabled'}> הוחזר</label>` : ''}</div>`).join('');
+    if (can) h += `<button class="btn" data-on="itemsDlg|${t.id}">${t.items.length ? 'עריכת ציוד' : '+ ניפוק ציוד'}</button>`;
+    if (t.items.some(i => i.kind === 'loan')) {
+      const l = t.loan;
+      h += `<p style="color:var(--gold);font-weight:700;margin-bottom:2px">למי הושאל</p>` + (!l || !l.name ? '<p style="color:#EBC25E">טרם הוזן שואל</p>'
+        : `<p><span class="m">שם:</span> ${esc(l.name)}${l.unit ? ' · ' + esc(l.unit) : ''}${l.phone ? ' · ' + esc(l.phone) : ''}</p>${l.due ? `<p><span class="m">להחזיר עד:</span> ${fmtDay(l.due)}${l.due < today() && outstanding(t).length ? ' · <b style="color:#E08A7E">באיחור</b>' : ''}</p>` : ''}
+        ${l.sig ? `<p class="m" style="font-size:12px">נחתם ${fmtStamp(l.signedAt)}${un(l.signedBy) ? ' · הוחתם על ידי ' + esc(un(l.signedBy)) : ''}</p><img src="${esc(l.sig)}" alt="חתימה" style="background:#fff;border-radius:8px;max-width:100%;height:80px">` : ''}`);
+      if (can) h += `<div><button class="btn" data-on="loanDlg|${t.id}">${l ? 'עריכת פרטי השואל' : 'פרטי השואל'}</button>${l && l.name ? `<button class="btn" data-on="signDlg|${t.id}">${l.sig ? 'חתימה מחדש' : 'החתמת השואל'}</button>` : ''}</div>`;
+    }
+  }
+  return h;
+}
+// equipment rows being edited (new task form / item dialog), kept in S.items
+const KIND = { loan: 'מושאל – חוזר ללוגיסטיקה', consumable: 'חד פעמי – ללא החזרה' };
+const itemsEditor = () => `<div id="ied">${S.items.map((it, i) => `<div style="display:flex;gap:8px;align-items:center;margin:3px 0"><span style="flex:1">${esc(it.qty + ' × ' + it.name)}</span>${tg(it.kind === 'loan' ? 'b' : '', it.kind === 'loan' ? 'מושאל' : 'חד פעמי')}<button class="btn" data-on="itemRm|${i}">הסרה</button></div>`).join('')}</div>
+  <div class="g c2"><div><label>פריט (למשל: שולחן)</label><input id="iname"></div><div><label>כמות</label><input id="iqty" type="number" min="1" value="1"></div></div>${sel('ikind', Object.entries(KIND), 'loan')}<button class="btn" data-on="itemAdd">+ הוספת פריט</button>`;
+const parseChecks = s => s.split('\n').map(x => x.trim()).filter(Boolean).slice(0, 40).map(t => ({ t, done: false }));
+
 // reports: the tasks that match the filter
 function repList() {
   const f = S.rf, from = f.from ? ilMs(f.from) : 0, to = f.to ? ilMs(addDays(f.to, 1)) : Infinity;
@@ -442,13 +548,18 @@ function repList() {
 const fmtFull = v => v ? new Date(v).toLocaleString('he-IL', { timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
 function taskRows(list) {
   const head = ['מזהה', 'כותרת', 'תיאור', 'סוג משימה', 'תחום ראשי', 'תחום מלא', 'דחיפות', 'סטטוס', 'מבצע', 'תפקיד המבצע', 'נוצרה על ידי', 'נוצרה',
-    'תאריך ביצוע', 'שעת התחלה', 'דד ליין', 'עודכנה', 'זמן טיפול', 'רכב', 'מספר רכב', 'קוד רכב', 'דיווח דלק', 'נדרש אישור מנהל', 'נימוק אחרון', 'מקור (בקשת קליטה)'];
+    'תאריך ביצוע', 'שעת התחלה', 'דד ליין', 'עודכנה', 'זמן טיפול', 'רכב', 'מספר רכב', 'קוד רכב', 'דיווח דלק', 'נדרש אישור מנהל', 'נימוק אחרון', 'מקור (בקשת קליטה)',
+    'שלבים (בוצעו/סה"כ)', 'ציוד חד פעמי', 'ציוד מושאל', 'מושאל שטרם הוחזר', 'שואל', 'יחידת השואל', 'טלפון השואל', 'להחזיר עד', 'נחתם', 'משימה חוזרת'];
   return [head, ...list.map(t => {
     const v = veh(t.vehicleId), who = S.users.find(u => u.id === t.assigneeId) || (S.me.id === t.assigneeId ? S.me : null), s0 = sla(t);
     return [t.id, t.title, t.description, kind(t), rootName(t.domainId), dn(t.domainId), UR[t.urgency], ST[t.status], un(t.assigneeId), who ? ROLES[who.role] : '',
       un(t.creatorId), fmtFull(t.created), t.startDate ? fmtDay(t.startDate) : 'מיידי', t.startTime || '', t.deadline ? fmtDay(t.deadline.slice(0, 10)) + ' ' + t.deadline.slice(11, 16) : '',
       fmtFull(t.updated), scheduled(t) ? 'מתוכננת' : (s0 === 'breach' ? 'חריגה' : s0.startsWith('warn') ? 'מתקרבת' : 'תקין') + ' ' + slaPct(t) + '%',
-      v?.name || '', v?.plate || '', v?.code || '', FUEL[t.fuel] || '', t.requiresApproval ? 'כן' : 'לא', t.note, t.intakeId ? 'כן' : ''];
+      v?.name || '', v?.plate || '', v?.code || '', FUEL[t.fuel] || '', t.requiresApproval ? 'כן' : 'לא', t.note, t.intakeId ? 'כן' : '',
+      t.checklist.length ? t.checklist.filter(c => c.done).length + '/' + t.checklist.length : '',
+      t.items.filter(i => i.kind !== 'loan').map(i => i.qty + ' ' + i.name).join(', '), t.items.filter(i => i.kind === 'loan').map(i => i.qty + ' ' + i.name).join(', '),
+      outstanding(t).map(i => i.qty + ' ' + i.name).join(', '), t.loan?.name || '', t.loan?.unit || '', t.loan?.phone || '', t.loan?.due ? fmtDay(t.loan.due) : '',
+      t.loan ? (t.loan.sig ? 'כן' : 'לא') : '', t.recurringId ? 'כן' : ''];
   })];
 }
 async function allSheets() {
@@ -456,7 +567,13 @@ async function allSheets() {
     ['משתמשים', [['שם', 'שם משתמש', 'תפקיד', 'תחומים', 'מצב'], ...S.users.map(u => [u.name, u.username, ROLES[u.role], u.domainIds.map(dn).join(', '), u.deleted ? 'נמחק' : u.active ? 'פעיל' : 'מושבת'])]],
     ['רכבים', [['סוג רכב', 'מספר רכב', 'קוד רכב', 'קוד דלק', 'פעיל'], ...S.vehicles.map(v => [v.name, v.plate, v.code, v.fuelCode, v.active ? 'כן' : 'לא'])]],
     ['בקשות קליטה', [['כותרת', 'פירוט', 'מקור', 'תחום', 'סטטוס', 'נפתחה על ידי', 'נפתחה', 'נימוק החלטה'], ...S.intake.map(i => [i.title, i.details, i.source, dn(i.domainId), { new: 'חדשה', approved: 'אושרה', rejected: 'נדחתה' }[i.status] || i.status, un(i.createdBy), fmtFull(i.created), i.decisionNote])]],
+    ['ציוד מושאל', [['משימה', 'פריט', 'כמות', 'שואל', 'יחידה', 'טלפון', 'להחזיר עד', 'הוחזר', 'הוחזר בתאריך', 'סומן על ידי', 'נחתם'],
+      ...S.tasks.flatMap(t => t.items.filter(i => i.kind === 'loan').map(i => [t.title, i.name, i.qty, t.loan?.name || '', t.loan?.unit || '', t.loan?.phone || '', t.loan?.due ? fmtDay(t.loan.due) : '',
+        i.returned ? 'כן' : 'לא', fmtStamp(i.returnedAt), un(i.returnedBy), t.loan?.sig ? 'כן' : 'לא']))]],
     ['תחומים', [['תחום', 'נתיב מלא', 'מוסתר'], ...S.doms.map(d => [d.name, dn(d.id), d.hidden ? 'כן' : 'לא'])]]];
+  const vl = [['רכב', 'מספר רכב', 'זמן', 'סוג', "קילומטראז'", 'הערה', 'נרשם על ידי']];
+  for (const v of S.vehicles) { try { for (const e of await R.vehicleLog(v)) vl.push([v.name, v.plate, fmtFull(e.created), LOGT[e.type] || e.type, e.km ?? '', e.note, un(e.by)]); } catch (e) { } }
+  out.push(['יומן רכבים', vl]);
   if (isSuper()) {
     const l = (await getDocs(query(collection(db, 'audit'), orderBy('ts', 'desc'), limit(300)))).docs.map(d => d.data());
     out.push(['יומן פעילות', [['זמן', 'משתמש', 'פעולה', 'סוג', 'מזהה', 'לפני', 'אחרי'], ...l.map(r => [fmtFull(ms(r.ts)), un(r.uid), ACT[r.action] || r.action, r.entity, r.entityId, r.before || '', r.after || ''])]]);
@@ -518,7 +635,7 @@ const closeDlg = () => $('#dlg').close();
 
 // ---------------------------------------------------------------- screens
 const NAV = () => [['home', 'מסך הבית'], ['tasks', 'משימות'], ...(isStaff() ? [['staff', 'משימות סגל']] : []), ['intake', 'תיבת קליטה'],
-  ...(isStaff() ? [['soldiers', 'חיילים וסגל'], ['reports', 'דוחות']] : []), ...(isSuper() ? [['admin', 'ניהול']] : []), ['settings', 'הגדרות']];
+  ...(isStaff() ? [['equipment', 'ציוד מושאל'], ['soldiers', 'חיילים וסגל'], ['reports', 'דוחות']] : []), ...(isSuper() ? [['admin', 'ניהול']] : []), ['settings', 'הגדרות']];
 
 function login(setup) {
   $('#v').innerHTML = `<div class="login"><div class="box"><img src="/logo_mpt.png" width="130" alt="מפא״ת">
@@ -558,7 +675,11 @@ const kpi = (n, l, c, v) => `<div class="card kpi ${c}" data-on="go|${v}" style=
 const V = {
   home() {
     const open = S.tasks.filter(t => isOpen(t) && !scheduled(t)), planned = S.tasks.filter(scheduled).sort((a, b) => startMs(a) - startMs(b));
-    $('#main').innerHTML = `<h1>שלום, ${esc(S.me.name)}</h1><p class="m">${dowOf(today())}, ${fmtDay(today())}</p>
+    const now = Date.now(), soon = S.tasks.filter(t => isOpen(t) && deadlineMs(t) && deadlineMs(t) >= now && deadlineMs(t) <= now + 7200000 && (isStaff() || t.assigneeId === S.me.id));
+    const lateL = isStaff() ? S.tasks.filter(t => outstanding(t).length && t.loan?.due && t.loan.due < today()) : [], va = isStaff() ? vehicleAlerts() : [];
+    const toMe = S.tasks.filter(t => t.staffTask && isOpen(t) && t.assigneeId === S.me.id).length;
+    const alerts = soon.length || lateL.length || va.length ? card(`<h2>לתשומת לב</h2>${soon.map(t => `<p style="color:#EBC25E">• דד ליין בעוד פחות משעתיים: ${esc(t.title)} (${dlLabel(t)})</p>`).join('')}${lateL.map(t => `<p style="color:#E08A7E;cursor:pointer" data-on="go|equipment">• ציוד באיחור: ${esc(t.title)} · ${esc(t.loan.name || '')}</p>`).join('')}${va.map(x => `<p style="color:#EBC25E">• ${esc(x)}</p>`).join('')}`, 'w') : '';
+    $('#main').innerHTML = `<h1>שלום, ${esc(S.me.name)}</h1><p class="m">${dowOf(today())}, ${fmtDay(today())}</p>${toMe ? `<div class="card" data-on="go|staff" style="cursor:pointer;color:#7FA7D9">יש לך ${toMe} משימות סגל פתוחות</div>` : ''}${alerts}
     <div class="g k">${kpi(open.length, 'משימות פתוחות', '', 'tasks')}${kpi(open.filter(t => ['urgent', 'critical'].includes(t.urgency)).length, 'דחופות', 'w', 'tasks')}
     ${kpi(open.filter(t => sla(t) === 'breach').length, 'חריגות זמן טיפול', 'e', 'tasks')}${kpi(planned.length, 'מתוכננות', 'b', 'tasks')}
     ${isStaff() ? kpi(S.tasks.filter(t => t.status === 'pending_approval').length, 'ממתינות לאישור', '', 'tasks') + kpi(S.intake.filter(i => i.status === 'new').length, 'בקשות בקליטה', '', 'intake') : ''}</div>
@@ -578,13 +699,50 @@ const V = {
       list = l.length ? taskList(l) : '<p class="m">אין משימות להצגה.</p>';
     }
     const doms = myDoms();
-    const form = !isStaff() ? '' : S.adding ? card(`<h2>משימה חדשה</h2><label>כותרת</label><input id="nt"><label>פירוט (לא חובה)</label><textarea id="ndesc" rows="2"></textarea>
+    const tplSel = S.templates.length ? `<label>מתבנית (לא חובה)</label>${sel('ntpl', [['', 'ללא תבנית'], ...S.templates.map(x => [x.id, x.name])], '')}` : '';
+    const form = !isStaff() ? '' : S.adding ? card(`<h2>משימה חדשה</h2>${tplSel}<label>כותרת</label><input id="nt"><label>פירוט (לא חובה)</label><textarea id="ndesc" rows="2"></textarea>
       <div class="g c2"><div><label>תחום</label>${sel('nd', domOpts(doms), doms[0]?.id)}</div><div><label>דחיפות</label>${sel('nu', Object.entries(UR), 'normal')}</div>
       <div><label>מבצע</label><span id="naw">${sel('na', [['', 'ללא'], ...assignable(doms[0]).map(u => [u.id, u.name])], '')}</span></div><div>${dateField('ndate', null)}</div><div>${timeField('ntime', null)}</div><div>${dlField('ndl', null)}</div><div id="nvw">${vehField('nv', doms[0]?.id, null)}</div></div>
-      <label><input type="checkbox" id="nr" style="width:auto"> נדרש אישור מנהל לסגירה</label><button class="btn p" data-on="newTask">יצירת משימה</button> <button class="btn" data-on="S_adding|false">ביטול</button>`)
-      : `<button class="btn p" data-on="S_adding|true">+ משימה חדשה</button>`;
+      <label>שלבי ביצוע (שורה לכל שלב, לא חובה)</label><textarea id="nck" rows="3"></textarea><label>ציוד (לא חובה)</label>${itemsEditor()}
+      <label><input type="checkbox" id="nr" style="width:auto"> נדרש אישור מנהל לסגירה</label><button class="btn p" data-on="newTask">יצירת משימה</button> <button class="btn" data-on="tplSave">שמירה כתבנית</button> <button class="btn" data-on="S_adding|false">ביטול</button>`)
+      : `<button class="btn p" data-on="S_adding|true">+ משימה חדשה</button> <button class="btn" data-on="go|recurring">משימות חוזרות · ${S.recurring.filter(r => r.active).length}</button>`;
     $('#main').innerHTML = `<h1>משימות</h1>${form}<div class="fcs">${fc('active', 'פעילות · ' + active.length)}${fc('planned', 'מתוכננות · ' + planned.length)}${fc('closed', 'סגורות · ' + closed.length)}${fc('all', 'הכל · ' + mine.length)}</div>${list}`;
     const nd = $('#nd'); if (nd) nd.onchange = () => { $('#naw').innerHTML = sel('na', [['', 'ללא'], ...assignable(dom(nd.value)).map(u => [u.id, u.name])], ''); $('#nvw').innerHTML = vehField('nv', nd.value, null); };
+    const tp = $('#ntpl'); if (tp) tp.onchange = () => {
+      const x = S.templates.find(y => y.id === tp.value); if (!x) return;
+      $('#nt').value = x.title; $('#ndesc').value = x.description || ''; $('#nu').value = x.urgency; $('#nr').checked = !!x.requiresApproval;
+      $('#nck').value = (x.checklist || []).map(c => c.t).join('\n'); S.items = (x.items || []).map(i => ({ ...i })); $('#ied').outerHTML = itemsEditor().split('<div class="g c2">')[0];
+    };
+  },
+  equipment() {
+    const t0 = today(), out = S.tasks.filter(t => outstanding(t).length).sort((a, b) => (a.loan?.due || '9') .localeCompare(b.loan?.due || '9'));
+    const late = out.filter(t => t.loan?.due && t.loan.due < t0), back = S.tasks.filter(t => t.items.some(i => i.kind === 'loan') && !outstanding(t).length).sort((a, b) => b.updated - a.updated);
+    const fc = (k, l) => `<button class="fc ${S.ef === k ? 'on' : ''}" data-on="setEF|${k}">${l}</button>`;
+    const l = { out, late, back }[S.ef];
+    $('#main').innerHTML = `<h1>ציוד מושאל</h1><p class="m">ציוד שנופק במשימות וצריך לחזור ללוגיסטיקה. סימון "הוחזר" נשמר ביומן הפעילות.</p>
+      <div class="fcs">${fc('out', 'בחוץ · ' + out.length)}${fc('late', 'באיחור · ' + late.length)}${fc('back', 'הוחזר · ' + back.length)}</div>
+      ${l.length ? l.map(t => { const lt = t.loan?.due && t.loan.due < t0 && outstanding(t).length; return card(`<b>${esc(t.title)}</b>
+        <p class="m">${t.loan ? 'שואל: ' + esc([t.loan.name, t.loan.unit, t.loan.phone].filter(Boolean).join(' · ')) : '<span style="color:#EBC25E">טרם הוזן שואל</span>'}</p>
+        ${t.loan?.due ? `<p style="color:${lt ? '#E08A7E' : 'var(--mut)'}">להחזיר עד ${fmtDay(t.loan.due)}${lt ? ' · באיחור' : ''}</p>` : ''}${t.loan ? tg(t.loan.sig ? 'o' : 'w', t.loan.sig ? 'נחתם' : 'לא נחתם') : ''}
+        ${t.items.map((it, i) => it.kind === 'loan' ? `<label class="rad"><input type="checkbox" ${it.returned ? 'checked' : ''} data-on="retTgl|${t.id}|${i}"> ${esc(it.qty + ' × ' + it.name)}</label>` : '').join('')}`, lt ? 'e' : ''); }).join('') : '<p class="m">אין ציוד להצגה.</p>'}`;
+  },
+  recurring() {
+    const r = S.editR ? S.recurring.find(x => x.id === S.editR) : null, doms = myDoms(), d0 = r?.domainId || doms[0]?.id;
+    const form = S.recForm ? card(`<h2>${r ? 'עריכת כלל' : 'כלל חדש'}</h2><label>כותרת</label><input id="rt" value="${esc(r?.title || '')}"><label>פירוט (לא חובה)</label><textarea id="rdsc" rows="2">${esc(r?.description || '')}</textarea>
+      <div class="g c2"><div><label>תחום</label>${sel('rdom', domOpts(doms), d0)}</div><div><label>דחיפות</label>${sel('rurg', Object.entries(UR), r?.urgency || 'normal')}</div>
+      <div><label>מבצע</label><span id="rwho">${sel('rass', [['', 'ללא'], ...assignable(dom(d0)).map(u => [u.id, u.name])], r?.assigneeId || '')}</span></div><div><label>שעת התחלה (לא חובה)</label><input type="time" id="rtime" value="${r?.startTime || ''}"></div>
+      <div><label>תדירות</label>${sel('rfreq', [['daily', 'כל יום'], ['weekly', 'שבועי'], ['monthly', 'חודשי']], r?.freq || 'weekly')}</div><div><label>ימים</label><div id="rdays"></div></div><div id="rvw">${vehField('rveh', d0, r?.vehicleId)}</div></div>
+      <label>שלבי ביצוע (שורה לכל שלב, לא חובה)</label><textarea id="rck" rows="3">${esc((r?.checklist || []).map(c => c.t).join('\n'))}</textarea>
+      <button class="btn p" data-on="recSave">שמירה</button> <button class="btn" data-on="recForm|false">ביטול</button>`) : `<button class="btn p" data-on="recNew">+ כלל חדש</button>`;
+    $('#main').innerHTML = `<h1>משימות חוזרות</h1><button class="btn" data-on="go|tasks">חזרה למשימות</button><p class="m">המשימות נפתחות אוטומטית לשבוע הקרוב, כשמנהל פותח את האפליקציה. הן מופיעות אצל המבצע תחת "מתוכננות".</p>${form}
+      ${S.recurring.length ? S.recurring.map(x => card(`<b>${esc(x.title)}${x.active ? '' : ' (מושהה)'}</b><p class="m">${esc(recLabel(x) + ' · ' + dn(x.domainId) + (un(x.assigneeId) ? ' · ' + un(x.assigneeId) : ''))}</p>${x.lastGen ? `<p class="m" style="font-size:12px">נפתחו משימות עד ${fmtDay(x.lastGen)}</p>` : ''}
+        <button class="btn" data-on="recEdit|${x.id}">עריכה</button><button class="btn" data-on="recTgl|${x.id}">${x.active ? 'השהיה' : 'הפעלה'}</button>`)).join('') : '<p class="m">אין משימות חוזרות.</p>'}`;
+    if (S.recForm) {
+      const days = () => { const f = $('#rfreq').value, cur = r?.freq === f ? (r.days || []) : (f === 'weekly' ? [0] : [1]);
+        $('#rdays').innerHTML = f === 'daily' ? '<p class="m">כל יום</p>' : f === 'weekly' ? DOWS.map((n, i) => `<label class="rad" style="display:inline-flex;margin-inline-end:8px"><input type="checkbox" class="rd" value="${i}" ${cur.includes(i) ? 'checked' : ''}> ${n}</label>`).join('') : `<input id="rmd" placeholder="למשל 1,15" value="${cur.join(',')}">`; };
+      days(); $('#rfreq').onchange = days;
+      $('#rdom').onchange = () => { const v = $('#rdom').value; $('#rwho').innerHTML = sel('rass', [['', 'ללא'], ...assignable(dom(v)).map(u => [u.id, u.name])], ''); $('#rvw').innerHTML = vehField('rveh', v, null); };
+    }
   },
   intake() {
     const doms = myDoms().length ? myDoms() : S.doms.filter(d => !d.hidden);
@@ -632,7 +790,13 @@ const V = {
     const bars = (rows, cls) => rows.length ? rows.map(([k, n]) => `<div class="bar"><div class="bl"><span>${esc(k)}</span><span class="m">${n} · ${Math.round(n * 100 / Math.max(1, list.length))}%</span></div><div class="bt"><i class="${cls}" style="width:${Math.round(n * 100 / Math.max(...rows.map(r => r[1])))}%"></i></div></div>`).join('') : '<p class="m">אין נתונים.</p>';
     const cnt = fn => Object.entries(list.reduce((m, t) => { const k = fn(t); m[k] = (m[k] || 0) + 1; return m; }, {})).sort((a, b) => b[1] - a[1]);
     const done = list.filter(t => t.status === 'done').length, late = list.filter(t => isOpen(t) && sla(t) === 'breach').length;
-    $('#main').innerHTML = `<h1>דוחות וניתוח</h1>${S.me.role === 'domain_manager' ? '<p class="m">מוצגות המשימות של התחומים שלך ומשימות הסגל שלך.</p>' : ''}
+    const since = Date.now() - 7 * 86400000, loadBy = {};
+    S.tasks.filter(t => isOpen(t) && !scheduled(t) && t.assigneeId).forEach(t => loadBy[t.assigneeId] = (loadBy[t.assigneeId] || 0) + 1);
+    const top = Object.entries(loadBy).sort((a, b) => b[1] - a[1]).slice(0, 5);
+    const weekly = card(`<h2>סיכום שבועי · 7 ימים אחרונים</h2><p>נפתחו: ${S.tasks.filter(t => t.created >= since).length} · הושלמו: ${S.tasks.filter(t => t.status === 'done' && t.updated >= since).length}</p>
+      <p>פתוחות בחריגה כעת: ${S.tasks.filter(t => isOpen(t) && !scheduled(t) && sla(t) === 'breach').length} · פריטים מושאלים בחוץ: ${S.tasks.reduce((n, t) => n + outstanding(t).length, 0)}</p>
+      ${top.length ? '<p style="color:var(--gl)">העמוסים ביותר (משימות פתוחות): ' + top.map(([id, n]) => esc(un(id) || '?') + ' ' + n).join(' · ') + '</p>' : ''}`, 'b');
+    $('#main').innerHTML = `<h1>דוחות וניתוח</h1>${weekly}${S.me.role === 'domain_manager' ? '<p class="m">מוצגות המשימות של התחומים שלך ומשימות הסגל שלך.</p>' : ''}
     ${card(`<h2>סינון</h2><div class="g c2"><div><label>אדם (מבצע או יוצר)</label>${sel('rw', [['', 'כולם'], ...S.users.map(u => [u.id, u.name + ' · ' + ROLES[u.role] + (u.deleted ? ' (נמחק)' : '')])], f.who || '')}</div>
       <div><label>תפקיד המבצע</label>${sel('rr', [['', 'כל התפקידים'], ...Object.entries(ROLES)], f.role || '')}</div>
       <div><label>תחום</label>${sel('rd', [['', 'כל התחומים'], ...roots.map(d => [d.id, d.name])], f.root || '')}</div>
@@ -663,10 +827,13 @@ const V = {
       const e = S.editV ? veh(S.editV) : null;
       h = `<p class="m">משימה בתחום שיש בשמו "רכב" (וכל תת־תחום שלו) מחייבת בחירת רכב. הנהג רואה את פרטי הרכב במשימה.</p>`
         + card(`<h2>${e ? 'עריכת רכב' : 'רכב חדש'}</h2><div class="g c2"><div><label>סוג רכב</label><input id="vn" value="${esc(e?.name || '')}"></div><div><label>מספר רכב</label><input id="vp" value="${esc(e?.plate || '')}"></div>
-          <div><label>קוד רכב</label><input id="vc" value="${esc(e?.code || '')}"></div><div><label>קוד דלק</label><input id="vf" value="${esc(e?.fuelCode || '')}"></div></div>
+          <div><label>קוד רכב</label><input id="vc" value="${esc(e?.code || '')}"></div><div><label>קוד דלק</label><input id="vf" value="${esc(e?.fuelCode || '')}"></div>
+          <div><label>טסט בתוקף עד</label><input type="date" id="vte" value="${e?.testExpiry || ''}"></div><div><label>ביטוח בתוקף עד</label><input type="date" id="vie" value="${e?.insuranceExpiry || ''}"></div>
+          <div><label>טיפול הבא בקילומטראז' (לא חובה)</label><input type="number" id="vsk" min="0" value="${e?.serviceKm ?? ''}"></div></div>
           <button class="btn p" data-on="vSave">${e ? 'שמירה' : 'הוספה'}</button>${e ? ' <button class="btn" data-on="vEdit|">ביטול</button>' : ''}`)
         + (S.vehicles.length ? S.vehicles.map(v => card(`<b>${esc(v.name)}${v.active ? '' : ' (לא פעיל)'}</b><p class="m">מספר: ${esc(v.plate)} · קוד רכב: ${esc(v.code)} · קוד דלק: ${esc(v.fuelCode)}</p>
-          <button class="btn" data-on="vEdit|${v.id}">עריכה</button><button class="btn" data-on="vTgl|${v.id}">${v.active ? 'הוצאה משימוש' : 'החזרה לשימוש'}</button>`)).join('') : '<p class="m">אין רכבים.</p>');
+          <p class="m" style="font-size:12px">${esc([v.testExpiry ? 'טסט עד ' + fmtDay(v.testExpiry) : '', v.insuranceExpiry ? 'ביטוח עד ' + fmtDay(v.insuranceExpiry) : '', S.km[v.id] != null ? S.km[v.id] + ' ק"מ' : '', v.serviceKm ? 'טיפול ב־' + v.serviceKm : ''].filter(Boolean).join(' · '))}</p>
+          <button class="btn" data-on="vEdit|${v.id}">עריכה</button><button class="btn" data-on="vLog|${v.id}">יומן</button><button class="btn" data-on="vTgl|${v.id}">${v.active ? 'הוצאה משימוש' : 'החזרה לשימוש'}</button>`)).join('') : '<p class="m">אין רכבים.</p>');
     } else h = '<div id="aud"><p class="m">טוען...</p></div>';
     $('#main').innerHTML = `<h1>ניהול</h1><div class="fcs">${fc('users', 'משתמשים')}${fc('domains', 'תחומים')}${fc('vehicles', 'רכבים')}${fc('audit', 'יומן פעילות')}</div>${h}`;
     if (S.sub === 'audit') loadAudit();
@@ -689,12 +856,107 @@ async function loadAudit() {
 // ---------------------------------------------------------------- handlers
 Object.assign(window, {
   setF: k => { S.f = k; V.tasks(); }, setSF: k => { S.sf = k; V.soldiers(); }, setSR: k => { S.sr = k; V.soldiers(); }, setSub: k => { S.sub = k; V.admin(); },
-  setSTF: k => { S.stf = k; V.staff(); },
-  S_adding: v => { S.adding = v; V.tasks(); }, S_addingStaff: v => { S.adding = v; V.staff(); },
+  setSTF: k => { S.stf = k; V.staff(); }, setEF: k => { S.ef = k; V.equipment(); },
+  // ---- checklist / equipment / loan
+  ckTgl(id, i) {
+    const t = S.tasks.find(x => x.id === id), ch = t.checklist.map((c, j) => j === +i ? { ...c, done: !c.done } : c);
+    act(() => R.saveWork(t, { checklist: ch }, 'checklist')).then(() => { if ($('#dlg').open) window.openTask(id); });
+  },
+  retTgl(id, i) {
+    const t = S.tasks.find(x => x.id === id), me = S.me.id;
+    const items = t.items.map((x, j) => j === +i ? { ...x, returned: !x.returned, returnedAt: !x.returned ? nowStr() : null, returnedBy: !x.returned ? me : null } : x);
+    const back = !t.items[+i].returned;
+    act(() => R.saveWork(t, { items }, 'return'), back ? 'סומן כהוחזר' : null).then(() => { if ($('#dlg').open) window.openTask(id); });
+  },
+  itemAdd() {
+    const n = $('#iname').value.trim(), q = Math.max(1, parseInt($('#iqty').value, 10) || 1);
+    if (!n) return say('חסר שם פריט');
+    S.items.push({ name: n.slice(0, 100), qty: q, kind: $('#ikind').value, returned: false, returnedAt: null, returnedBy: null });
+    $('#ied').outerHTML = itemsEditor().split('<div class="g c2">')[0]; $('#iname').value = ''; $('#iqty').value = '1';
+  },
+  itemRm(i) { S.items.splice(+i, 1); $('#ied').outerHTML = itemsEditor().split('<div class="g c2">')[0]; },
+  itemsDlg(id) {
+    const t = S.tasks.find(x => x.id === id); S.items = t.items.map(x => ({ ...x }));
+    dialog(`<h2>ציוד במשימה</h2><b>${esc(t.title)}</b>${itemsEditor()}<br><button class="btn p" data-on="itemsGo|${id}">שמירה</button> <button class="btn" data-on="openTask|${id}">חזרה</button>`);
+  },
+  itemsGo(id) { const t = S.tasks.find(x => x.id === id), items = S.items.slice(0, 60); S.items = []; act(() => R.saveWork(t, { items }, 'items'), 'הציוד נשמר').then(() => window.openTask(id)); },
+  loanDlg(id) {
+    const t = S.tasks.find(x => x.id === id), l = t.loan || {};
+    dialog(`<h2>למי הושאל הציוד</h2><label>שם השואל</label><input id="ln" value="${esc(l.name || '')}"><label>יחידה</label><input id="lu" value="${esc(l.unit || '')}">
+      <label>טלפון</label><input id="lp" type="tel" value="${esc(l.phone || '')}"><label>להחזיר עד (לא חובה)</label><input type="date" id="ld" value="${l.due || ''}">
+      <button class="btn p" data-on="loanGo|${id}">שמירה</button> <button class="btn" data-on="openTask|${id}">חזרה</button>`);
+  },
+  loanGo(id) {
+    const t = S.tasks.find(x => x.id === id), n = $('#ln').value.trim(); if (!n) return say('חסר שם השואל');
+    const l = t.loan || {}, loan = { name: n.slice(0, 100), unit: $('#lu').value.trim().slice(0, 100), phone: $('#lp').value.replace(/[^0-9-]/g, '').slice(0, 20), due: $('#ld').value || null, sig: l.sig || null, signedAt: l.signedAt || null, signedBy: l.signedBy || null };
+    act(() => R.saveWork(t, { loan }, 'loan'), 'פרטי השואל נשמרו').then(() => window.openTask(id));
+  },
+  signDlg(id) {
+    const t = S.tasks.find(x => x.id === id);
+    dialog(`<h2>חתימת השואל</h2><p class="m">${esc(t.loan.name)} מאשר שקיבל את הציוד המושאל ויחזיר אותו ללוגיסטיקה.</p>
+      <canvas id="sig" width="360" height="150" style="background:#fff;border-radius:10px;width:100%;touch-action:none"></canvas>
+      <button class="btn" data-on="sigClear">ניקוי</button> <button class="btn p" data-on="signGo|${id}">שמירת החתימה</button> <button class="btn" data-on="openTask|${id}">חזרה</button>`);
+    const c = $('#sig'), g = c.getContext('2d'); g.lineWidth = 3; g.lineCap = 'round'; g.strokeStyle = '#000'; S._signed = false;
+    let down = false;
+    const pos = e => { const r = c.getBoundingClientRect(); return [(e.clientX - r.left) * c.width / r.width, (e.clientY - r.top) * c.height / r.height]; };
+    c.onpointerdown = e => { down = true; c.setPointerCapture(e.pointerId); const [x, y] = pos(e); g.beginPath(); g.moveTo(x, y); };
+    c.onpointermove = e => { if (!down) return; const [x, y] = pos(e); g.lineTo(x, y); g.stroke(); S._signed = true; };
+    c.onpointerup = c.onpointercancel = () => { down = false; };
+  },
+  sigClear() { const c = $('#sig'); c.getContext('2d').clearRect(0, 0, c.width, c.height); S._signed = false; },
+  signGo(id) {
+    if (!S._signed) return say('יש לחתום');
+    const c = $('#sig'), o = document.createElement('canvas'); o.width = c.width; o.height = c.height;
+    const g = o.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, o.width, o.height); g.drawImage(c, 0, 0);
+    const t = S.tasks.find(x => x.id === id), loan = { ...t.loan, sig: o.toDataURL('image/png'), signedAt: nowStr(), signedBy: S.me.id };
+    if (loan.sig.length > 80000) return say('החתימה גדולה מדי, נסה שוב');
+    act(() => R.saveWork(t, { loan }, 'signature'), 'החתימה נשמרה').then(() => window.openTask(id));
+  },
+  tplSave() {
+    const title = $('#nt').value.trim(); if (!title) return say('חסרה כותרת');
+    dialog(`<h2>שמירה כתבנית</h2><label>שם התבנית (למשל: הקמת אירוע)</label><input id="tpn"><button class="btn p" data-on="tplGo">שמירה</button>`);
+    S._tpl = { title, description: $('#ndesc').value.trim(), urgency: $('#nu').value, requiresApproval: $('#nr').checked, checklist: parseChecks($('#nck').value), items: S.items.slice() };
+  },
+  tplGo() { const n = $('#tpn').value.trim(); if (!n) return say('חסר שם'); closeDlg(); const f = { name: n.slice(0, 80), ...S._tpl }; R.saveTemplate(f).then(async () => { say('התבנית נשמרה'); S.templates = (await getDocs(collection(db, 'templates'))).docs.map(d => ({ id: d.id, ...d.data() })); }).catch(e => say(heb(e))); },
+  // ---- recurring
+  recNew() { S.editR = null; S.recForm = true; V.recurring(); },
+  recEdit(id) { S.editR = id; S.recForm = true; V.recurring(); },
+  recForm(v) { S.recForm = v; V.recurring(); },
+  recSave() {
+    const r = S.editR ? S.recurring.find(x => x.id === S.editR) : null, d = dom($('#rdom').value), title = $('#rt').value.trim(), freq = $('#rfreq').value;
+    if (!title || !d) return say('חסרים כותרת או תחום');
+    const days = freq === 'daily' ? [] : freq === 'weekly' ? [...document.querySelectorAll('.rd:checked')].map(x => +x.value) : [...new Set(($('#rmd').value || '').split(',').map(x => parseInt(x, 10)).filter(x => x >= 1 && x <= 31))];
+    if (freq !== 'daily' && !days.length) return say('יש לבחור ימים');
+    const f = { title, description: $('#rdsc').value.trim(), urgency: $('#rurg').value, assigneeId: $('#rass').value || null, requiresApproval: r?.requiresApproval || false,
+      checklist: parseChecks($('#rck').value), startTime: timeVal('rtime'), vehicleId: $('#rveh')?.value || null, freq, days, active: r ? r.active !== false : true };
+    S.recForm = false; act(() => R.saveRecurring(r, f, d), 'הכלל נשמר. המשימות ייפתחו בכניסה הבאה של מנהל');
+  },
+  recTgl(id) {
+    const r = S.recurring.find(x => x.id === id), d = dom(r.domainId); if (!d) return;
+    const f = { title: r.title, description: r.description || '', urgency: r.urgency, assigneeId: r.assigneeId || null, requiresApproval: !!r.requiresApproval, checklist: r.checklist || [],
+      startTime: r.startTime || null, vehicleId: r.vehicleId || null, freq: r.freq, days: r.days || [], active: !r.active };
+    act(() => R.saveRecurring(r, f, d));
+  },
+  // ---- vehicle log
+  async vLog(id) {
+    const v = veh(id);
+    dialog(`<h2>יומן רכב: ${esc(vLabel(v))}</h2><p><span class="m">טסט עד:</span> ${v.testExpiry ? fmtDay(v.testExpiry) : '—'} · <span class="m">ביטוח עד:</span> ${v.insuranceExpiry ? fmtDay(v.insuranceExpiry) : '—'}</p>
+      <p><span class="m">טיפול הבא:</span> ${v.serviceKm ?? '—'} · <span class="m">קילומטראז' אחרון:</span> ${S.km[v.id] ?? '—'}</p>
+      <h2>רישום חדש</h2>${sel('lgt', Object.entries(LOGT), 'km')}<label>קילומטראז'</label><input id="lgk" type="number" min="0"><label>הערה</label><input id="lgn"><button class="btn p" data-on="vLogAdd|${id}">הוספה</button>
+      <h2>היסטוריה</h2><div id="lgl"><p class="m">טוען...</p></div>`);
+    try { const l = await R.vehicleLog(v); $('#lgl').innerHTML = l.length ? l.map(e => `<p>${fmtFull(e.created)} · ${LOGT[e.type] || e.type}${e.km != null ? ' · ' + e.km + ' ק"מ' : ''}<br><span class="m" style="font-size:12px">${esc([un(e.by), e.note].filter(Boolean).join(' · '))}</span></p>`).join('') : '<p class="m">אין רישומים.</p>'; } catch (e) { $('#lgl').innerHTML = ''; }
+  },
+  vLogAdd(id) {
+    const v = veh(id), t = $('#lgt').value, k = parseInt($('#lgk').value, 10), n = $('#lgn').value.trim();
+    if (t === 'km' && !(k >= 0)) return say("חסר קילומטראז'");
+    act(() => R.addLog(v, t, t === 'note' || !(k >= 0) ? null : k, n), 'נרשם').then(() => window.vLog(id));
+  },
+  S_adding: v => { S.adding = v; S.items = []; V.tasks(); }, S_addingStaff: v => { S.adding = v; V.staff(); },
   fuelGo(id, to) {
     const f = document.querySelector('input[name=fuel]:checked')?.value; if (!f) return say('יש לבחור תשובה');
     const t = S.tasks.find(x => x.id === id);
-    closeDlg(); act(() => R.finishVehicle(t, to, f), f === 'low' ? 'הסטטוס עודכן. נפתחה משימת השלמת דלק למחר' : 'הסטטוס עודכן');
+    const km = parseInt($('#fkm').value, 10);
+    closeDlg(); act(() => R.finishVehicle(t, to, f, Number.isFinite(km) && km >= 0 ? km : null), f === 'low' ? 'הסטטוס עודכן. נפתחה משימת השלמת דלק למחר' : 'הסטטוס עודכן');
   },
   ppDlg(id) {
     const t = S.tasks.find(x => x.id === id);
@@ -742,12 +1004,14 @@ Object.assign(window, {
   delGo(id) { closeDlg(); act(() => R.deleteUser(S.users.find(x => x.id === id)), 'המשתמש נמחק'); },
   vEdit(id) { S.editV = id || null; V.admin(); },
   vSave() {
-    const f = { name: $('#vn').value.trim(), plate: $('#vp').value.trim(), code: $('#vc').value.trim(), fuelCode: $('#vf').value.trim() };
+    const sk = parseInt($('#vsk').value, 10);
+    const f = { name: $('#vn').value.trim(), plate: $('#vp').value.trim(), code: $('#vc').value.trim(), fuelCode: $('#vf').value.trim(),
+      testExpiry: $('#vte').value || null, insuranceExpiry: $('#vie').value || null, serviceKm: Number.isFinite(sk) && sk >= 0 ? sk : null };
     if (!f.name || !f.plate) return say('חסרים סוג רכב או מספר רכב');
     const v = S.editV ? veh(S.editV) : null; S.editV = null;
     act(() => R.saveVehicle(v, { ...f, active: v ? v.active !== false : true }), v ? 'הרכב עודכן' : 'הרכב נוסף');
   },
-  vTgl(id) { const v = veh(id); act(() => R.saveVehicle(v, { name: v.name, plate: v.plate, code: v.code, fuelCode: v.fuelCode, active: !(v.active !== false) })); },
+  vTgl(id) { const v = veh(id); act(() => R.saveVehicle(v, { name: v.name, plate: v.plate, code: v.code, fuelCode: v.fuelCode, active: !(v.active !== false), testExpiry: v.testExpiry || null, insuranceExpiry: v.insuranceExpiry || null, serviceKm: v.serviceKm ?? null })); },
   repApply() { S.rf = { who: $('#rw').value, role: $('#rr').value, root: $('#rd').value, stat: $('#rs').value, from: $('#rf1').value, to: $('#rf2').value }; V.reports(); },
   repClear() { S.rf = {}; V.reports(); },
   xlsFiltered() { download(xlsx([['משימות', taskRows(repList())]]), 'משימות_' + stamp() + '.xlsx'); },
@@ -759,7 +1023,8 @@ Object.assign(window, {
       return dialog(`<h2>סיום נסיעה – דיווח דלק</h2>${v ? `<p class="m">${esc(vLabel(v))}</p>` : ''}<p><b>האם יש מעל חצי מיכל דלק?</b></p>
         <label class="rad"><input type="radio" name="fuel" value="ok"> כן, יש מעל חצי מיכל</label><label class="rad"><input type="radio" name="fuel" value="refueled"> לא היה – תדלקתי</label>
         <label class="rad" style="color:#EBC25E"><input type="radio" name="fuel" value="low"> חסר דלק ולא הצלחתי לתדלק</label>
-        <p class="m">אם חסר דלק, תיפתח אוטומטית משימת השלמת דלק למחר על אותו רכב. המנהל יכול להעביר אותה למבצע אחר.</p><button class="btn p" data-on="fuelGo|${id}|${to}">אישור וסיום</button>`);
+        <p class="m">אם חסר דלק, תיפתח אוטומטית משימת השלמת דלק למחר על אותו רכב. המנהל יכול להעביר אותה למבצע אחר.</p>
+        <label>קילומטראז' בסיום הנסיעה (לא חובה)</label><input id="fkm" type="number" min="0"><button class="btn p" data-on="fuelGo|${id}|${to}">אישור וסיום</button>`);
     }
     if (NEED_NOTE.includes(to)) {
       dialog(`<h2>נימוק (חובה)</h2><textarea id="note" rows="3"></textarea><button class="btn p" data-on="mvNote|${id}|${to}">אישור</button>`);
@@ -777,8 +1042,9 @@ Object.assign(window, {
     const sd = dateVal('ndate'), st = timeVal('ntime'), dl = dlVal('ndl'), e = dlErr(sd, st, dl);
     if (e) return say(e);
     act(async () => {
-      await R.createTask({ title, description: $('#ndesc').value, domain: d, urgency: $('#nu').value, assigneeId: $('#na').value || null, requiresApproval: $('#nr').checked, startDate: sd, startTime: st, deadline: dl, vehicleId: v, staffTask: staff });
-      S.adding = false;
+      await R.createTask({ title, description: $('#ndesc').value, domain: d, urgency: $('#nu').value, assigneeId: $('#na').value || null, requiresApproval: $('#nr').checked, startDate: sd, startTime: st, deadline: dl, vehicleId: v, staffTask: staff,
+        checklist: parseChecks($('#nck')?.value || ''), items: staff ? [] : S.items.map(i => ({ ...i, returned: false, returnedAt: null, returnedBy: null })) });
+      S.adding = false; S.items = [];
     }, sd ? 'המשימה תוכננה ל־' + fmtDay(sd) + (st ? ' ' + st : '') : 'המשימה נוצרה');
   },
   async openTask(id) {
@@ -791,6 +1057,7 @@ Object.assign(window, {
       ${line('נוצרה', fmtTime(t.created) + (un(t.creatorId) ? ' · ' + un(t.creatorId) : ''))}${line('עודכנה', fmtTime(t.updated))}${line('נדרש אישור מנהל', t.requiresApproval ? 'כן' : '')}${line('נימוק אחרון', t.note)}
       ${can ? `<hr style="border-color:var(--line)"><h2>עריכה</h2>${dateField('edate', t.startDate)}${timeField('etime', t.startTime)}${dlField('edl', t.deadline)}${vehField('ev', t.domainId, t.vehicleId)}<label>דחיפות</label>${sel('eu', Object.entries(UR), t.urgency)}
       <label>מבצע</label>${sel('ea', [['', 'ללא'], ...who.map(u => [u.id, u.name])], t.assigneeId || '')}<button class="btn p" data-on="saveTask|${t.id}">שמירת שינויים</button>` : ''}
+      ${workHtml(t)}
       <hr style="border-color:var(--line)"><h2>תמונות</h2><div id="files" class="files"><p class="m">טוען...</p></div><button class="btn" data-on="upStart|task|${t.id}">+ צירוף תמונה</button>
       <div id="hist"></div>`);
     R.files(t).then(l => { const el = $('#files'); if (el) el.innerHTML = l.length ? l.map(f => `<img src="${esc(f.data)}" alt="${esc(f.name)}" title="${esc(un(f.by) + ' · ' + fmtTime(f.created) + ' · הוצהר כבלמ״ס')}" data-on="bigImg|${f.id}|${t.id}">`).join('') : '<p class="m">אין תמונות.</p>'; S._files = l; }).catch(() => { const el = $('#files'); if (el) el.innerHTML = ''; });
