@@ -122,12 +122,21 @@ class MainActivity : ComponentActivity() {
 
 fun toast(ctx: android.content.Context, m: String) = Toast.makeText(ctx, m, Toast.LENGTH_LONG).show()
 
-/** Runs an action, shows the Hebrew error or the success message, and reloads. */
-fun CoroutineScope.act(ctx: android.content.Context, st: St, okMsg: String?, block: suspend () -> Unit) = launch {
+/** App-wide scope: actions keep running even when the form or dialog that started them closes. */
+val appScope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
+
+/** Runs an action, shows the Hebrew error or the success message, and reloads.
+ *  Runs in [appScope], not in the caller's composition scope, so closing a form
+ *  or dialog right after the action no longer cancels the save or the reload. */
+@Suppress("UnusedReceiverParameter")
+fun CoroutineScope.act(ctx: android.content.Context, st: St, okMsg: String?, block: suspend () -> Unit) = appScope.launch {
+    val app = ctx.applicationContext
     try {
-        block(); okMsg?.let { toast(ctx, it) }; st.load()
+        block(); okMsg?.let { toast(app, it) }; st.load()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
     } catch (e: Exception) {
-        toast(ctx, heb(e))
+        toast(app, heb(e))
     }
 }
 
