@@ -340,3 +340,50 @@ test('manager lists the staff tasks he gave, across domains', async () => {
   await assertSucceeds(getDocs(query(collection(as('mgr'), 'tasks'), where('creatorId', '==', 'mgr'), where('staffTask', '==', true))));
   await assertSucceeds(getDocs(query(collection(as('mgr2'), 'tasks'), where('assigneeId', '==', 'mgr2'))));
 });
+
+// ---------- equipment, loans, checklist ----------
+test('assignee ticks the checklist, issues equipment, takes a signature and marks returns', async () => {
+  await env.withSecurityRulesDisabled(ctx => updateDoc(doc(ctx.firestore(), 'tasks/t1'), { checklist: [{ t: 'a', done: false }, { t: 'b', done: false }] }));
+  const items = [{ name: 'שולחן', qty: 10, kind: 'loan', returned: false }, { name: 'מזלגות', qty: 200, kind: 'consumable' }];
+  const loan = { name: 'דני', unit: 'אגף ב', phone: '050', due: '2027-01-03', sig: 'data:image/png;base64,AAAA', signedAt: '2027-01-01T10:00' };
+  await assertSucceeds(audited('sol1', 'task', 'tasks/t1', { checklist: [{ t: 'a', done: true }, { t: 'b', done: false }], items, loan, updated: serverTimestamp() }));
+  await assertSucceeds(audited('sol1', 'task', 'tasks/t1', { items: [{ ...items[0], returned: true }, items[1]], updated: serverTimestamp() }));
+  await assertFails(audited('sol1', 'task', 'tasks/t1', { checklist: [{ t: 'a', done: true }], updated: serverTimestamp() }));       // cannot drop items
+  await assertFails(audited('sol1', 'task', 'tasks/t1', { loan: { ...loan, sig: 'data:text/html;base64,AA' }, updated: serverTimestamp() }));
+  await assertFails(audited('sol1', 'task', 'tasks/t1', { loan: { ...loan, extra: 1 }, updated: serverTimestamp() }));
+  await assertFails(audited('sol1', 'task', 'tasks/t2', { items, updated: serverTimestamp() }));                                     // not his task
+  await assertFails(audited('sol1', 'task', 'tasks/t1', { items, urgency: 'critical', updated: serverTimestamp() }));
+  await assertSucceeds(audited('mgr', 'task', 'tasks/n20', newTask('d1a', 'sol1', { checklist: [{ t: 'x', done: false }], items, loan: null }), 'set'));
+});
+
+// ---------- templates, recurring, vehicle log ----------
+test('templates: staff only', async () => {
+  const t = { name: 'אירוע', title: 'הקמת אירוע', description: '', urgency: 'normal', requiresApproval: false, checklist: [], items: [] };
+  await assertSucceeds(audited('mgr', 'template', 'templates/tp1', { ...t, createdBy: 'mgr' }, 'set'));
+  await assertFails(audited('sol1', 'template', 'templates/tp2', { ...t, createdBy: 'sol1' }, 'set'));
+  await assertFails(getDocs(collection(as('sol1'), 'templates')));
+  await assertFails(deleteDoc(doc(as('mgr2'), 'templates/tp1')));
+  await assertSucceeds(deleteDoc(doc(as('mgr'), 'templates/tp1')));
+});
+test('recurring rules: managers inside their scope; generated tasks carry the rule id', async () => {
+  const r = { title: 'בדיקת רכבים', description: '', domainId: 'd1a', urgency: 'normal', assigneeId: 'sol1', requiresApproval: false, checklist: [],
+    startTime: '08:00', vehicleId: null, freq: 'weekly', days: [0], active: true, lastGen: null, createdBy: 'mgr', ...pf('d1a') };
+  await assertSucceeds(audited('mgr', 'recurring', 'recurring/r1', r, 'set'));
+  await assertFails(audited('mgr2', 'recurring', 'recurring/r2', { ...r, createdBy: 'mgr2' }, 'set'));
+  await assertFails(audited('mgr', 'recurring', 'recurring/r3', { ...r, freq: 'hourly' }, 'set'));
+  await assertSucceeds(audited('mgr', 'recurring', 'recurring/r1', { lastGen: '2027-01-10' }));
+  await assertFails(getDoc(doc(as('mgr2'), 'recurring/r1')));
+  await assertSucceeds(audited('mgr', 'task', 'tasks/rec_r1_2027-01-10', newTask('d1a', 'sol1', { recurringId: 'r1', startDate: '2027-01-10' }), 'set'));
+});
+test('vehicle log: any active user appends readings; nobody edits; super sets expiry dates', async () => {
+  await env.withSecurityRulesDisabled(ctx => setDoc(doc(ctx.firestore(), 'vehicles/v1'), { name: 'v', plate: '1', code: '1', fuelCode: '1', active: true }));
+  const up = async (uid, data, lid) => { const db = as(uid), b = writeBatch(db); const a = auditOf(db, b, uid, 'vehicle', 'v1'); b.set(doc(db, 'vehicles/v1/log/' + lid), { ...data, lastAudit: a }); return b.commit(); };
+  const e = by => ({ type: 'km', km: 12345, date: '2027-01-01', note: '', by, created: serverTimestamp(), taskId: 't1' });
+  await assertSucceeds(up('sol1', e('sol1'), 'l1'));
+  await assertFails(up('sol1', e('mgr'), 'l2'));
+  await assertFails(up('sol1', { ...e('sol1'), km: -5 }, 'l3'));
+  await assertFails(up('gone', e('gone'), 'l4'));
+  await assertFails(deleteDoc(doc(as('admin'), 'vehicles/v1/log/l1')));
+  await assertSucceeds(audited('admin', 'vehicle', 'vehicles/v1', { name: 'v', plate: '1', code: '1', fuelCode: '1', active: true, testExpiry: '2027-05-01', insuranceExpiry: '2027-06-01', serviceKm: 20000 }, 'set'));
+  await assertFails(audited('admin', 'vehicle', 'vehicles/v1', { name: 'v', plate: '1', code: '1', fuelCode: '1', active: true, testExpiry: 'soon' }, 'set'));
+});

@@ -57,9 +57,27 @@ service cloud.firestore {
     // who may manage a task: managers in scope, or the manager who gave a staff task
     function canManage(r) { return inScope(r) || (isStaff() && opt(r, 'staffTask') == true && r.creatorId == request.auth.uid); }
     function canRead(r) { return canManage(r) || (active() && r.assigneeId == request.auth.uid); }
+    // checklist / equipment lists and the loan record (who borrowed, signature)
+    function listOk(l, max) { return l == null || (l is list && l.size() <= max); }
+    function sigOk(x) { return x == null || (x is string && x.size() <= 80000 && x.matches('^data:image/png;base64,.*')); }
+    function loanOk(m) {
+      return m == null || (m is map && m.keys().hasOnly(['name', 'unit', 'phone', 'due', 'sig', 'signedAt', 'signedBy'])
+        && text(m.get('name', ''), 100) && text(m.get('unit', ''), 100) && text(m.get('phone', ''), 30)
+        && okDate(m.get('due', null)) && sigOk(m.get('sig', null)));
+    }
+    function workOk(d) { return listOk(opt(d, 'checklist'), 40) && listOk(opt(d, 'items'), 60) && loanOk(opt(d, 'loan')); }
+    // the assignee ticks the checklist, issues equipment, takes the signature and marks returns
+    function assigneeWork() {
+      return active() && resource.data.assigneeId == request.auth.uid
+        && changed().hasOnly(['checklist', 'items', 'loan', 'updated', 'lastAudit'])
+        && workOk(request.resource.data)
+        && (opt(resource.data, 'checklist') == null || opt(request.resource.data, 'checklist') == null
+            || request.resource.data.checklist.size() == resource.data.checklist.size());
+    }
     function taskKeys() {
       return ['title', 'description', 'domainId', 'urgency', 'status', 'requiresApproval', 'creatorId', 'assigneeId',
               'startDate', 'startTime', 'deadline', 'vehicleId', 'fuel', 'staffTask', 'fuelFor', 'note', 'intakeId',
+              'checklist', 'items', 'loan', 'recurringId',
               'created', 'updated', 'lastAudit', 'p0', 'p1', 'p2', 'p3'];
     }
 
@@ -157,7 +175,7 @@ service cloud.firestore {
       return canManage(resource.data)
         && changed().hasOnly(['status', 'note', 'updated', 'lastAudit', 'title', 'description',
                               'urgency', 'assigneeId', 'startDate', 'startTime', 'deadline', 'requiresApproval',
-                              'vehicleId', 'fuel'])
+                              'vehicleId', 'fuel', 'checklist', 'items', 'loan'])
         // edits other than status are allowed only while the task is open
         && (s in openStatuses() || changed().hasOnly(['status', 'note', 'updated', 'lastAudit']))
         && (to == s
@@ -167,7 +185,7 @@ service cloud.firestore {
         && text(n.title, 200) && n.title.size() > 0 && text(n.description, 4000)
         && n.urgency in urgencies() && n.requiresApproval is bool && okDate(n.startDate)
         && okTime(opt(n, 'startTime')) && okDeadline(opt(n, 'deadline'))
-        && vehicleOk(opt(n, 'vehicleId')) && fuelOk(opt(n, 'fuel'))
+        && vehicleOk(opt(n, 'vehicleId')) && fuelOk(opt(n, 'fuel')) && workOk(n)
         && assigneeOk(n);
     }
     match /tasks/{id} {
@@ -175,7 +193,7 @@ service cloud.firestore {
       allow create: if isStaff()
         && request.resource.data.keys().hasOnly(taskKeys())
         && vehicleOk(opt(request.resource.data, 'vehicleId')) && opt(request.resource.data, 'fuel') == null
-        && opt(request.resource.data, 'staffTask') in [null, true, false]
+        && opt(request.resource.data, 'staffTask') in [null, true, false] && workOk(request.resource.data)
         && request.resource.data.creatorId == request.auth.uid
         && request.resource.data.status == 'new'
         && text(request.resource.data.title, 200) && request.resource.data.title.size() > 0
@@ -207,7 +225,7 @@ service cloud.firestore {
         && audited(request.resource.data, 'task', id);
       allow update: if request.resource.data.updated == request.time
         && audited(request.resource.data, 'task', id)
-        && (soldierMove() || staffChange());
+        && (soldierMove() || staffChange() || assigneeWork());
       allow delete: if false;
 
       // photos attached to a task (stored inline, compressed). Each upload carries the
@@ -231,11 +249,60 @@ service cloud.firestore {
     match /vehicles/{id} {
       allow read: if active();
       allow create, update: if isSuper()
-        && request.resource.data.keys().hasOnly(['name', 'plate', 'code', 'fuelCode', 'active', 'lastAudit'])
+        && request.resource.data.keys().hasOnly(['name', 'plate', 'code', 'fuelCode', 'active', 'lastAudit',
+             'testExpiry', 'insuranceExpiry', 'serviceKm'])
+        && okDate(opt(request.resource.data, 'testExpiry')) && okDate(opt(request.resource.data, 'insuranceExpiry'))
+        && (opt(request.resource.data, 'serviceKm') == null || request.resource.data.serviceKm is int)
         && text(request.resource.data.name, 80) && request.resource.data.name.size() > 0
         && text(request.resource.data.plate, 30) && text(request.resource.data.code, 30)
         && text(request.resource.data.fuelCode, 30) && request.resource.data.active is bool
         && audited(request.resource.data, 'vehicle', id);
+      allow delete: if false;
+
+      // vehicle log: odometer readings, services, notes. Append-only.
+      match /log/{lid} {
+        allow read: if active();
+        allow create: if active()
+          && request.resource.data.keys().hasOnly(['type', 'km', 'date', 'note', 'by', 'created', 'taskId', 'lastAudit'])
+          && request.resource.data.by == request.auth.uid
+          && request.resource.data.type in ['km', 'service', 'note']
+          && (request.resource.data.km == null || (request.resource.data.km is int && request.resource.data.km >= 0 && request.resource.data.km < 3000000))
+          && okDate(request.resource.data.date) && text(request.resource.data.note, 500)
+          && request.resource.data.created == request.time
+          && audited(request.resource.data, 'vehicle', id);
+        allow update, delete: if false;
+      }
+    }
+
+    // ---------- task templates (staff) ----------
+    match /templates/{id} {
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+        && request.resource.data.keys().hasOnly(['name', 'title', 'description', 'urgency', 'requiresApproval', 'checklist', 'items', 'createdBy', 'lastAudit'])
+        && text(request.resource.data.name, 80) && request.resource.data.name.size() > 0
+        && text(request.resource.data.title, 200) && text(request.resource.data.description, 4000)
+        && request.resource.data.urgency in urgencies() && request.resource.data.requiresApproval is bool
+        && listOk(request.resource.data.checklist, 40) && listOk(request.resource.data.items, 60)
+        && (resource == null ? request.resource.data.createdBy == request.auth.uid : request.resource.data.createdBy == resource.data.createdBy)
+        && audited(request.resource.data, 'template', id);
+      allow delete: if isSuper() || (isStaff() && resource.data.createdBy == request.auth.uid);
+    }
+
+    // ---------- recurring tasks (staff, by domain scope) ----------
+    match /recurring/{id} {
+      allow read: if inScope(resource.data);
+      allow create, update: if isStaff()
+        && request.resource.data.keys().hasOnly(['title', 'description', 'domainId', 'urgency', 'assigneeId', 'requiresApproval',
+             'checklist', 'startTime', 'vehicleId', 'freq', 'days', 'active', 'lastGen', 'createdBy', 'lastAudit', 'p0', 'p1', 'p2', 'p3'])
+        && (resource == null || inScope(resource.data))
+        && pathOk(request.resource.data) && inScope(request.resource.data)
+        && text(request.resource.data.title, 200) && request.resource.data.title.size() > 0 && text(request.resource.data.description, 4000)
+        && request.resource.data.urgency in urgencies() && request.resource.data.requiresApproval is bool
+        && request.resource.data.freq in ['daily', 'weekly', 'monthly'] && request.resource.data.days is list && request.resource.data.days.size() <= 31
+        && request.resource.data.active is bool && okDate(request.resource.data.lastGen) && okTime(request.resource.data.startTime)
+        && listOk(request.resource.data.checklist, 40) && vehicleOk(request.resource.data.vehicleId)
+        && assigneeOk(request.resource.data)
+        && audited(request.resource.data, 'recurring', id);
       allow delete: if false;
     }
 
