@@ -78,15 +78,12 @@ object Repo {
         val docs = when {
             me.isSuper -> c.get().await().documents
             // managers: their domains, plus staff tasks given to them or by them in other domains
-            me.isManager -> scoped(c, me, doms) + mine(c, me)
-            else -> mine(c, me)
+            me.isManager -> scoped(c, me, doms) + c.whereEqualTo("assigneeId", me.id).get().await().documents +
+                c.whereEqualTo("creatorId", me.id).whereEqualTo("staffTask", true).get().await().documents
+            else -> c.whereEqualTo("assigneeId", me.id).get().await().documents
         }
         return docs.distinctBy { it.id }.map(Task::of).sortedByDescending { it.created }
     }
-
-    private suspend fun mine(c: com.google.firebase.firestore.CollectionReference, me: User) =
-        c.whereEqualTo("assigneeId", me.id).get().await().documents +
-            c.whereEqualTo("creatorId", me.id).get().await().documents
 
     suspend fun vehicles(): List<Vehicle> = db.collection("vehicles").get().await().documents.map(Vehicle::of).sortedBy { it.name }
 

@@ -335,3 +335,8 @@ test('task photos: assignee and managers upload with the unclassified declaratio
   await assertFails(getDocs(collection(as('sol2'), 'tasks/t1/files')));
   await assertFails(deleteDoc(doc(as('admin'), 'tasks/t1/files/f2')));
 });
+test('manager lists the staff tasks he gave, across domains', async () => {
+  await assertSucceeds(audited('mgr', 'task', 'tasks/s9', newTask('d1', 'mgr2', { staffTask: true }), 'set'));
+  await assertSucceeds(getDocs(query(collection(as('mgr'), 'tasks'), where('creatorId', '==', 'mgr'), where('staffTask', '==', true))));
+  await assertSucceeds(getDocs(query(collection(as('mgr2'), 'tasks'), where('assigneeId', '==', 'mgr2'))));
+});

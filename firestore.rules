@@ -56,7 +56,7 @@ service cloud.firestore {
     function fuelOk(f) { return f == null || f in ['ok', 'refueled', 'low']; }
     // who may manage a task: managers in scope, or the manager who gave a staff task
     function canManage(r) { return inScope(r) || (isStaff() && opt(r, 'staffTask') == true && r.creatorId == request.auth.uid); }
-    function canRead(r) { return canManage(r) || (active() && (r.assigneeId == request.auth.uid || r.creatorId == request.auth.uid)); }
+    function canRead(r) { return canManage(r) || (active() && r.assigneeId == request.auth.uid); }
     function taskKeys() {
       return ['title', 'description', 'domainId', 'urgency', 'status', 'requiresApproval', 'creatorId', 'assigneeId',
               'startDate', 'startTime', 'deadline', 'vehicleId', 'fuel', 'staffTask', 'fuelFor', 'note', 'intakeId',
