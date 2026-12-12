@@ -77,10 +77,97 @@ object Repo {
         val c = db.collection("tasks")
         val docs = when {
             me.isSuper -> c.get().await().documents
-            me.isManager -> scoped(c, me, doms)
-            else -> c.whereEqualTo("assigneeId", me.id).get().await().documents
+            // managers: their domains, plus staff tasks given to them or by them in other domains
+            me.isManager -> scoped(c, me, doms) + mine(c, me)
+            else -> mine(c, me)
         }
         return docs.distinctBy { it.id }.map(Task::of).sortedByDescending { it.created }
+    }
+
+    private suspend fun mine(c: com.google.firebase.firestore.CollectionReference, me: User) =
+        c.whereEqualTo("assigneeId", me.id).get().await().documents +
+            c.whereEqualTo("creatorId", me.id).get().await().documents
+
+    suspend fun vehicles(): List<Vehicle> = db.collection("vehicles").get().await().documents.map(Vehicle::of).sortedBy { it.name }
+
+    suspend fun saveVehicle(v: Vehicle?, name: String, plate: String, code: String, fuelCode: String, active: Boolean) {
+        val b = db.batch()
+        val ref = if (v == null) db.collection("vehicles").document() else db.collection("vehicles").document(v.id)
+        val data = mapOf("name" to name.trim(), "plate" to plate.trim(), "code" to code.trim(), "fuelCode" to fuelCode.trim(), "active" to active)
+        val a = newAudit(b, if (v == null) "vehicle.create" else "vehicle.update", "vehicle", ref.id, v?.let { mapOf("name" to it.name, "plate" to it.plate, "active" to it.active) }, data)
+        b.set(ref, data + mapOf("lastAudit" to a))
+        b.commit().await()
+    }
+
+    suspend fun files(t: Task): List<TaskFile> =
+        db.collection("tasks").document(t.id).collection("files").get().await().documents.map(TaskFile::of).sortedBy { it.created }
+
+    /** Adds a compressed photo to a task, with the uploader's "unclassified" declaration. */
+    suspend fun addFile(t: Task, name: String, dataUrl: String) {
+        val b = db.batch()
+        val ref = db.collection("tasks").document(t.id).collection("files").document()
+        val a = newAudit(b, "task.file", "task", t.id, null, mapOf("file" to name, "declared_unclassified" to true))
+        b.set(ref, mapOf(
+            "name" to name.take(200), "mime" to "image/jpeg", "data" to dataUrl, "by" to uid(),
+            "created" to FieldValue.serverTimestamp(), "declared" to true, "lastAudit" to a,
+        ))
+        b.commit().await()
+    }
+
+    suspend fun setPhoto(u: User, dataUrl: String?) {
+        val b = db.batch()
+        val a = newAudit(b, "user.photo", "user", u.id, null, mapOf("photo" to if (dataUrl == null) "removed" else "set", "declared_unclassified" to true))
+        b.update(db.collection("users").document(u.id), mapOf("photo" to dataUrl, "lastAudit" to a))
+        b.commit().await()
+    }
+
+    /** Removes a user from the app: blocked for good, open tasks left without an assignee. History stays. */
+    suspend fun deleteUser(u: User, openTasks: List<Task>) {
+        val b = db.batch()
+        for (t in openTasks.take(400)) {
+            val a = newAudit(b, "task.update", "task", t.id, mapOf("assignee_id" to u.id), mapOf("assignee_id" to null, "reason" to "user deleted"))
+            b.update(db.collection("tasks").document(t.id), mapOf("assigneeId" to null, "updated" to FieldValue.serverTimestamp(), "lastAudit" to a))
+        }
+        val a = newAudit(b, "user.delete", "user", u.id, mapOf("name" to u.name, "role" to u.role), mapOf("deleted" to true))
+        b.update(db.collection("users").document(u.id), mapOf("active" to false, "deleted" to true, "lastAudit" to a))
+        b.commit().await()
+    }
+
+    /**
+     * Finishing a vehicle task: the fuel report is saved with the status. "Low fuel" opens,
+     * in the same batch, a refuel task for the next day on the same vehicle and driver.
+     */
+    suspend fun finishVehicle(t: Task, to: String, fuel: String, vehicle: Vehicle?) {
+        val b = db.batch()
+        val a = newAudit(b, "task.status", "task", t.id, t.status, mapOf("to" to to, "fuel" to fuel))
+        b.update(db.collection("tasks").document(t.id), mapOf(
+            "status" to to, "fuel" to fuel, "updated" to FieldValue.serverTimestamp(), "lastAudit" to a,
+        ))
+        if (fuel == "low") {
+            val ref = db.collection("tasks").document("fuel_" + t.id)
+            val driver = t.assigneeId ?: uid()
+            val tomorrow = L.today().plusDays(1).toString()
+            val a2 = newAudit(b, "task.create", "task", ref.id, null, mapOf("auto" to "fuel", "for" to t.id))
+            b.set(ref, mapOf(
+                "title" to "השלמת דלק" + (vehicle?.let { " – " + it.label } ?: ""),
+                "description" to "נפתחה אוטומטית: בסיום המשימה \"" + t.title + "\" דווח שחסר דלק.",
+                "domainId" to t.domainId, "urgency" to "high", "status" to "new", "requiresApproval" to false,
+                "creatorId" to uid(), "assigneeId" to driver, "startDate" to tomorrow, "startTime" to null, "deadline" to null,
+                "vehicleId" to t.vehicleId, "staffTask" to false, "fuelFor" to t.id, "note" to "", "intakeId" to null,
+                "created" to FieldValue.serverTimestamp(), "updated" to FieldValue.serverTimestamp(), "lastAudit" to a2,
+                "p0" to null, "p1" to null, "p2" to null, "p3" to null,
+            ) + taskPath(t))
+        }
+        b.commit().await()
+    }
+    private fun taskPath(t: Task): Map<String, Any?> = mapOf("p0" to t.p[0], "p1" to t.p[1], "p2" to t.p[2], "p3" to t.p[3])
+
+    /** Moves an unfinished task to another day (with a reason), keeping the same task. The deadline moves with it. */
+    suspend fun postpone(t: Task, day: LocalDate, reason: String) {
+        val shift = java.time.temporal.ChronoUnit.DAYS.between(t.startDate ?: L.today(), day)
+        val ch = mutableMapOf<String, Any?>("startDate" to day.toString(), "note" to reason)
+        t.deadline?.let { ch["deadline"] = L.dlStr(it.plusDays(shift)) }
+        editTask(t, ch)
     }
 
     suspend fun intake(me: User, doms: List<Domain>): List<Intake> {
@@ -112,6 +199,7 @@ object Repo {
         title: String, description: String, domain: Domain, urgency: String, assigneeId: String?,
         requiresApproval: Boolean, startDate: LocalDate?, intakeId: String? = null, batch: WriteBatch? = null,
         startTime: java.time.LocalTime? = null, deadline: java.time.LocalDateTime? = null,
+        vehicleId: String? = null, staffTask: Boolean = false,
     ): String {
         // an hour without a date means "today at that hour"
         val sd = startDate ?: if (startTime != null) L.today() else null
@@ -121,7 +209,8 @@ object Repo {
         b.set(ref, mapOf(
             "title" to title.trim(), "description" to description.trim(), "domainId" to domain.id, "urgency" to urgency,
             "status" to "new", "requiresApproval" to requiresApproval, "creatorId" to uid(), "assigneeId" to assigneeId,
-            "startDate" to sd?.toString(), "startTime" to L.timeStr(startTime), "deadline" to L.dlStr(deadline), "note" to "", "intakeId" to intakeId,
+            "startDate" to sd?.toString(), "startTime" to L.timeStr(startTime), "deadline" to L.dlStr(deadline),
+            "vehicleId" to vehicleId, "staffTask" to staffTask, "note" to "", "intakeId" to intakeId,
             "created" to FieldValue.serverTimestamp(), "updated" to FieldValue.serverTimestamp(), "lastAudit" to a,
         ) + pathFields(domain))
         if (batch == null) b.commit().await()
@@ -162,10 +251,10 @@ object Repo {
 
     suspend fun approveIntake(
         i: Intake, domain: Domain, urgency: String, assigneeId: String?, startDate: LocalDate?,
-        startTime: java.time.LocalTime? = null, deadline: java.time.LocalDateTime? = null,
+        startTime: java.time.LocalTime? = null, deadline: java.time.LocalDateTime? = null, vehicleId: String? = null,
     ) {
         val b = db.batch()
-        val tid = createTask(i.title, i.details, domain, urgency, assigneeId, false, startDate, i.id, b, startTime, deadline)
+        val tid = createTask(i.title, i.details, domain, urgency, assigneeId, false, startDate, i.id, b, startTime, deadline, vehicleId)
         val a = newAudit(b, "intake.approve", "intake", i.id, null, mapOf("task_id" to tid))
         b.update(db.collection("intake").document(i.id), mapOf("status" to "approved", "taskId" to tid, "lastAudit" to a))
         b.commit().await()

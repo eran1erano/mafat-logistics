@@ -36,7 +36,7 @@ object L {
 
 data class User(
     val id: String, val username: String, val name: String, val role: String,
-    val active: Boolean, val domainIds: List<String>,
+    val active: Boolean, val domainIds: List<String>, val photo: String? = null, val deleted: Boolean = false,
 ) {
     val isSuper get() = role == "superadmin"
     val isManager get() = role == "domain_manager"
@@ -47,6 +47,7 @@ data class User(
             d.id, d.getString("username").orEmpty(), d.getString("name").orEmpty(),
             d.getString("role") ?: "soldier", d.getBoolean("active") ?: false,
             (d.get("domainIds") as? List<*>)?.filterIsInstance<String>() ?: emptyList(),
+            d.getString("photo"), d.getBoolean("deleted") ?: false,
         )
     }
 }
@@ -68,6 +69,8 @@ data class Task(
     val creatorId: String, val assigneeId: String?, val startDate: LocalDate?,
     val note: String, val created: Long, val updated: Long, val intakeId: String?,
     val startTime: LocalTime? = null, val deadline: LocalDateTime? = null,
+    val vehicleId: String? = null, val fuel: String? = null, val staffTask: Boolean = false, val fuelFor: String? = null,
+    val p: List<String?> = listOf(null, null, null, null),
 ) {
     val open get() = status in L.OPEN
 
@@ -112,6 +115,8 @@ data class Task(
             d.getString("note").orEmpty(), ms(d, "created"), ms(d, "updated"), d.getString("intakeId"),
             d.getString("startTime")?.let { runCatching { LocalTime.parse(it) }.getOrNull() },
             d.getString("deadline")?.let { runCatching { LocalDateTime.parse(it) }.getOrNull() },
+            d.getString("vehicleId"), d.getString("fuel"), d.getBoolean("staffTask") ?: false, d.getString("fuelFor"),
+            (0..3).map { d.getString("p$it") },
         )
     }
 }
@@ -146,3 +151,22 @@ fun ms(d: DocumentSnapshot, f: String): Long = d.getTimestamp(f)?.toDate()?.time
 
 fun fmtTime(ms: Long): String =
     if (ms == 0L) "" else DateTimeFormatter.ofPattern("dd/MM HH:mm").format(Instant.ofEpochMilli(ms).atZone(L.ZONE))
+
+data class Vehicle(val id: String, val name: String, val plate: String, val code: String, val fuelCode: String, val active: Boolean) {
+    val label get() = "$name · $plate"
+
+    companion object {
+        fun of(d: DocumentSnapshot) = Vehicle(
+            d.id, d.getString("name").orEmpty(), d.getString("plate").orEmpty(), d.getString("code").orEmpty(),
+            d.getString("fuelCode").orEmpty(), d.getBoolean("active") ?: true,
+        )
+    }
+}
+
+data class TaskFile(val id: String, val name: String, val data: String, val by: String, val created: Long) {
+    companion object {
+        fun of(d: DocumentSnapshot) = TaskFile(d.id, d.getString("name").orEmpty(), d.getString("data").orEmpty(), d.getString("by").orEmpty(), ms(d, "created"))
+    }
+}
+
+val FUEL = linkedMapOf("ok" to "מעל חצי מיכל", "refueled" to "תודלק", "low" to "חסר דלק")

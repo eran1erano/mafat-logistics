@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -34,12 +35,15 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.AccountBox
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -70,6 +74,7 @@ class St {
     var users by mutableStateOf(listOf<User>())
     var tasks by mutableStateOf(listOf<Task>())
     var intake by mutableStateOf(listOf<Intake>())
+    var vehicles by mutableStateOf(listOf<Vehicle>())
     var loading by mutableStateOf(false)
 
     suspend fun load() {
@@ -79,14 +84,25 @@ class St {
         users = if (m.isStaff) Repo.users() else emptyList()
         tasks = Repo.tasks(m, doms)
         intake = if (m.isStaff) Repo.intake(m, doms) else emptyList()
+        vehicles = runCatching { Repo.vehicles() }.getOrDefault(emptyList())
     }
+
+    fun veh(id: String?) = vehicles.find { it.id == id }
+    /** Living users (deleted ones stay only for names in history). */
+    val people get() = users.filter { !it.deleted }
+    /** A domain is a vehicle domain when it, or a parent, has "רכב" in its name. */
+    fun isVehicleDom(id: String?): Boolean = dom(id)?.path?.any { p -> doms.find { it.id == p }?.name?.contains("רכב") == true } == true
+    /** Top-level domain name, for the analysis by area. */
+    fun rootName(id: String?): String = dom(id)?.path?.firstOrNull()?.let { r -> doms.find { it.id == r }?.name } ?: "ללא תחום"
+    /** Staff a manager can give a staff task to. */
+    fun staffPeople() = people.filter { it.active && it.isStaff }
 
     fun dom(id: String?) = doms.find { it.id == id }
     fun dn(id: String?): String = dom(id)?.let { d -> d.path.mapNotNull { p -> doms.find { it.id == p }?.name }.joinToString(" › ") } ?: ""
     fun un(id: String?): String = when {
         id == null -> ""
         id == me?.id -> me!!.name
-        else -> users.find { it.id == id }?.name ?: ""
+        else -> users.find { it.id == id }?.let { it.name + if (it.deleted) " (נמחק)" else "" } ?: ""
     }
 
     /** Domains I can use: all for the super-admin, otherwise my domains and everything under them. */
@@ -249,9 +265,11 @@ fun MainScreen(st: St, loggedOut: () -> Unit) {
     val tabs = buildList {
         add(Triple("home", "בית", Icons.Filled.Home))
         add(Triple("tasks", "משימות", Icons.Filled.List))
+        if (me.isStaff) add(Triple("staff", "משימות סגל", Icons.Filled.AccountBox))
         add(Triple("intake", "קליטה", Icons.Filled.Email))
         if (me.isStaff) add(Triple("soldiers", "חיילים", Icons.Filled.Person))
-        if (me.isSuper) add(Triple("admin", "ניהול", Icons.Filled.Settings))
+        if (me.isStaff) add(Triple("reports", "דוחות", Icons.Filled.Info))
+        if (me.isSuper) add(Triple("admin", "ניהול", Icons.Filled.Build))
     }
     var tab by remember { mutableStateOf("home") }
     var settings by remember { mutableStateOf(false) }
@@ -272,26 +290,35 @@ fun MainScreen(st: St, loggedOut: () -> Unit) {
             }
             IconButton({ settings = true }) { Icon(Icons.Filled.AccountCircle, "הגדרות", tint = C.gl) }
         }
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            if (settings) SettingsScreen(st, { settings = false }) { loggedOut() }
-            else when (tab) {
-                "home" -> HomeScreen(st) { tab = it }
-                "tasks" -> TasksScreen(st)
-                "intake" -> IntakeScreen(st)
-                "soldiers" -> SoldiersScreen(st)
-                "admin" -> AdminScreen(st)
+        // side menu on the right (the screen is right-to-left, so "start" is the right edge)
+        Row(Modifier.weight(1f).fillMaxWidth()) {
+            NavigationRail(
+                containerColor = C.blk,
+                modifier = Modifier.width(76.dp).fillMaxHeight().navigationBarsPadding().verticalScroll(rememberScrollState()),
+            ) {
+                tabs.forEach { (k, label, icon) ->
+                    NavigationRailItem(
+                        selected = tab == k && !settings, onClick = { tab = k; settings = false },
+                        icon = { Icon(icon, null) },
+                        label = { Text(label, fontSize = 11.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center, lineHeight = 12.sp) },
+                        colors = NavigationRailItemDefaults.colors(
+                            selectedIconColor = Color(0xFF1A1405), indicatorColor = C.gold, selectedTextColor = C.gl,
+                            unselectedIconColor = C.mut, unselectedTextColor = C.mut,
+                        ),
+                    )
+                }
             }
-        }
-        NavigationBar(containerColor = C.blk, modifier = Modifier.navigationBarsPadding()) {
-            tabs.forEach { (k, label, icon) ->
-                NavigationBarItem(
-                    selected = tab == k && !settings, onClick = { tab = k; settings = false },
-                    icon = { Icon(icon, null) }, label = { Text(label, fontSize = 12.sp) },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = Color(0xFF1A1405), indicatorColor = C.gold, selectedTextColor = C.gl,
-                        unselectedIconColor = C.mut, unselectedTextColor = C.mut,
-                    ),
-                )
+            Box(Modifier.weight(1f).fillMaxHeight().navigationBarsPadding()) {
+                if (settings) SettingsScreen(st, { settings = false }) { loggedOut() }
+                else when (tab) {
+                    "home" -> HomeScreen(st) { tab = it }
+                    "tasks" -> TasksScreen(st)
+                    "staff" -> StaffTasksScreen(st)
+                    "intake" -> IntakeScreen(st)
+                    "soldiers" -> SoldiersScreen(st)
+                    "reports" -> ReportsScreen(st)
+                    "admin" -> AdminScreen(st)
+                }
             }
         }
     }
@@ -320,6 +347,8 @@ fun HomeScreen(st: St, go: (String) -> Unit) {
     val planned = st.tasks.filter { it.scheduled }.sortedBy { it.startMs }
     Page {
         H1("שלום, ${me.name}")
+        val toMe = st.tasks.count { it.staffTask && it.open && it.assigneeId == me.id }
+        if (toMe > 0) Card(onClick = { go("staff") }, accent = C.blue) { Text("יש לך $toMe משימות סגל פתוחות", color = C.blue, fontWeight = FontWeight.Medium) }
         Muted(dow(L.today()) + ", " + L.today().format(L.DAY), 14); Gap()
         Row {
             Kpi(open.size, "משימות פתוחות", C.gold, Modifier.weight(1f)) { go("tasks") }

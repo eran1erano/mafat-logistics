@@ -62,6 +62,9 @@ fun TaskTags(st: St, t: Task) = FlowRow(horizontalArrangement = Arrangement.spac
     }
     if (!t.scheduled && t.startDate != null && t.open) Tag("תאריך: " + t.startDate.format(L.DAY_SHORT) + (t.startTime?.let { " " + it.format(L.HM) } ?: ""))
     if (t.deadline != null && t.open) Tag("דד ליין: " + t.deadlineLabel(), if (t.sla() == "breach") C.er else C.gold)
+    if (t.staffTask) Tag("משימת סגל", C.blue)
+    st.veh(t.vehicleId)?.let { Tag("רכב: " + it.label, C.gl) }
+    t.fuel?.let { Tag("דלק: " + (FUEL[it] ?: it), if (it == "low") C.wa else C.ok) }
 }
 
 /** The deadline must be after the task's start and not in the past. Null = OK. */
@@ -102,26 +105,46 @@ fun TaskActions(st: St, t: Task) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var askNote by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var askFuel by remember { mutableStateOf<String?>(null) }
+    var postpone by remember { mutableStateOf(false) }
     val btns = mutableListOf<Triple<String, String, Boolean>>() // to, label, primary
     val s = t.status
-    if (!me.isStaff && t.assigneeId == me.id) {
+    val manage = canManage(me, t)
+    if (t.assigneeId == me.id && (!me.isStaff || t.staffTask || !manage)) {
         if (s == "new" || s == "returned") btns += Triple("in_progress", "התחלת טיפול", true)
         if (s == "in_progress") btns += if (t.requiresApproval) Triple("pending_approval", "שליחה לאישור", true) else Triple("done", "סימון כהושלמה", true)
     }
-    if (me.isStaff) {
+    if (manage) {
         if (s == "pending_approval") { btns += Triple("done", "אישור", true); btns += Triple("returned", "החזרה לתיקון", false) }
         if (s in L.OPEN) { btns += Triple("done", "השלמה", false); btns += Triple("rejected", "דחייה", false); btns += Triple("cancelled", "ביטול", false) }
+        if (s in L.OPEN && s != "pending_approval") btns += Triple("postpone", "העברה ליום אחר", false)
     }
     if (btns.isEmpty()) return
     Gap(8)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         btns.distinctBy { it.first to it.second }.forEach { (to, label, primary) ->
             val go = {
-                if (to in L.NEED_NOTE) askNote = to to label
-                else scope.act(ctx, st, "הסטטוס עודכן") { Repo.moveTask(t, to, "") }
+                when {
+                    to == "postpone" -> postpone = true
+                    to in L.NEED_NOTE -> askNote = to to label
+                    // finishing a vehicle task: fuel report first (an approval of an already reported task skips it)
+                    t.vehicleId != null && to in setOf("done", "pending_approval") && t.fuel == null -> askFuel = to
+                    else -> scope.act(ctx, st, "הסטטוס עודכן") { Repo.moveTask(t, to, "") }
+                }
             }
             if (primary) GoldButton(label) { go() } else DarkButton(label) { go() }
         }
+    }
+    askFuel?.let { to ->
+        val v = st.veh(t.vehicleId)
+        FuelDialog(v, { askFuel = null }) { f ->
+            askFuel = null
+            scope.act(ctx, st, if (f == "low") "הסטטוס עודכן. נפתחה משימת השלמת דלק למחר" else "הסטטוס עודכן") { Repo.finishVehicle(t, to, f, v) }
+        }
+    }
+    if (postpone) PostponeDialog(t, { postpone = false }) { day, reason ->
+        postpone = false
+        scope.act(ctx, st, "המשימה הועברה ל־" + day.format(L.DAY)) { Repo.postpone(t, day, reason) }
     }
     askNote?.let { (to, label) ->
         NoteDialog("$label – נימוק (חובה)", { askNote = null }) { n ->
@@ -158,7 +181,8 @@ fun TaskDialog(st: St, t: Task, close: () -> Unit) {
     val me = st.me!!
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val canEdit = me.isStaff && t.open
+    val canEdit = canManage(me, t) && t.open
+    var veh by remember { mutableStateOf(t.vehicleId) }
     var date by remember { mutableStateOf(t.startDate) }
     var time by remember { mutableStateOf(t.startTime) }
     var dl by remember { mutableStateOf(t.deadline) }
@@ -178,6 +202,10 @@ fun TaskDialog(st: St, t: Task, close: () -> Unit) {
                 Line("תאריך ביצוע", t.startDate?.let { t.startLabel() + " · " + dow(it) } ?: "מיידי")
                 Line("דד ליין", t.deadline?.let { t.deadlineLabel() + " · " + dow(it.toLocalDate()) } ?: "")
                 Line("מבצע", st.un(t.assigneeId).ifBlank { "ללא" })
+                if (t.staffTask) Line("סוג", "משימת סגל · ניתנה על ידי " + st.un(t.creatorId))
+                VehicleInfo(st.veh(t.vehicleId))
+                Line("דיווח דלק", FUEL[t.fuel] ?: "")
+                if (t.fuelFor != null) Muted("נפתחה אוטומטית אחרי דיווח על חוסר דלק.", 12)
                 Line("נוצרה", fmtTime(t.created) + (st.un(t.creatorId).takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""))
                 Line("עודכנה", fmtTime(t.updated))
                 Line("נדרש אישור מנהל", if (t.requiresApproval) "כן" else "")
@@ -188,8 +216,9 @@ fun TaskDialog(st: St, t: Task, close: () -> Unit) {
                     DateField("תאריך ביצוע", date) { date = it }
                     TimeField("שעת התחלה", time) { time = it }
                     DeadlineField(dl) { dl = it }
+                    VehiclePicker(st, t.domainId, veh) { veh = it }
                     Picker("דחיפות", L.URGENCY.toList(), urg) { urg = it }
-                    Picker("מבצע", listOf<Pair<String?, String>>(null to "ללא") + st.assignable(st.dom(t.domainId)).map { it.id to it.name }, who) { who = it }
+                    Picker("מבצע", listOf<Pair<String?, String>>(null to "ללא") + (if (t.staffTask) st.staffPeople() else st.assignable(st.dom(t.domainId))).map { it.id to it.name }, who) { who = it }
                     Gap(6)
                     GoldButton("שמירת שינויים", Modifier.fillMaxWidth()) {
                         val sd = date ?: if (time != null) L.today() else null
@@ -199,11 +228,13 @@ fun TaskDialog(st: St, t: Task, close: () -> Unit) {
                         if (sd != t.startDate) ch["startDate"] = sd?.toString()
                         if (time != t.startTime) ch["startTime"] = L.timeStr(time)
                         if (dl != t.deadline) ch["deadline"] = L.dlStr(dl)
+                        if (veh != t.vehicleId) ch["vehicleId"] = veh
                         if (who != t.assigneeId) ch["assigneeId"] = who
                         if (urg != t.urgency) ch["urgency"] = urg
                         if (ch.isEmpty()) close() else { close(); scope.act(ctx, st, "המשימה עודכנה") { Repo.editTask(t, ch) } }
                     }
                 }
+                TaskFiles(st, t)
                 hist?.takeIf { it.isNotEmpty() }?.let { h ->
                     Gap(10); HorizontalDivider(color = C.line); Gap(6)
                     H2("היסטוריה")
@@ -225,7 +256,7 @@ fun actionName(a: String) = mapOf(
 )[a] ?: a
 
 @Composable
-fun NewTaskForm(st: St, done: () -> Unit) {
+fun NewTaskForm(st: St, staff: Boolean = false, done: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val doms = st.myDoms()
@@ -237,14 +268,17 @@ fun NewTaskForm(st: St, done: () -> Unit) {
     var date by remember { mutableStateOf<LocalDate?>(null) }
     var time by remember { mutableStateOf<java.time.LocalTime?>(null) }
     var dl by remember { mutableStateOf<java.time.LocalDateTime?>(null) }
+    var veh by remember { mutableStateOf<String?>(null) }
     var appr by remember { mutableStateOf(false) }
     Card {
-        H2("משימה חדשה")
+        H2(if (staff) "משימת סגל חדשה" else "משימה חדשה")
         Field("כותרת", title, { title = it })
         Field("פירוט (לא חובה)", desc, { desc = it }, lines = 2)
-        Picker("תחום", doms.map { it.id to st.dn(it.id) }, dom) { dom = it; who = null }
+        Picker("תחום", doms.map { it.id to st.dn(it.id) }, dom) { dom = it; if (!staff) who = null; veh = null }
         Picker("דחיפות", L.URGENCY.toList(), urg) { urg = it }
-        Picker("מבצע", listOf<Pair<String?, String>>(null to "ללא") + st.assignable(st.dom(dom)).map { it.id to it.name }, who) { who = it }
+        if (staff) Picker("למי (איש סגל)", listOf<Pair<String?, String>>(null to "בחירה") + st.staffPeople().map { it.id to it.name + " · " + (L.ROLES[it.role] ?: "") }, who) { who = it }
+        else Picker("מבצע", listOf<Pair<String?, String>>(null to "ללא") + st.assignable(st.dom(dom)).map { it.id to it.name }, who) { who = it }
+        VehiclePicker(st, dom, veh) { veh = it }
         DateField("תאריך ביצוע", date) { date = it }
         TimeField("שעת התחלה", time) { time = it }
         DeadlineField(dl) { dl = it }
@@ -256,22 +290,26 @@ fun NewTaskForm(st: St, done: () -> Unit) {
             val d = st.dom(dom)
             val err = deadlineError(date ?: L.today(), time, dl)
             if (title.isBlank() || d == null) toast(ctx, "חסרים כותרת או תחום")
+            else if (staff && who == null) toast(ctx, "יש לבחור איש סגל")
+            else if (st.isVehicleDom(dom) && veh == null && st.vehicles.any { it.active }) toast(ctx, "במשימת רכב יש לבחור רכב")
             else if (err != null) toast(ctx, err)
             else scope.act(ctx, st, if (date != null) "המשימה תוכננה ל־" + date!!.format(L.DAY) + (time?.let { " " + it.format(L.HM) } ?: "") else "המשימה נוצרה") {
-                Repo.createTask(title, desc, d, urg, who, appr, date, startTime = time, deadline = dl); done()
+                Repo.createTask(title, desc, d, urg, who, appr, date, startTime = time, deadline = dl, vehicleId = veh, staffTask = staff); done()
             }
         }
     }
 }
 
 @Composable
-fun TasksScreen(st: St) {
-    val me = st.me!!
+fun TasksScreen(st0: St) {
+    val me = st0.me!!
+    val st = st0
+    val mine = st.tasks.filter { !it.staffTask }
     var f by remember { mutableStateOf("active") }
     var adding by remember { mutableStateOf(false) }
-    val active = st.tasks.filter { it.open && !it.scheduled }
-    val planned = st.tasks.filter { it.scheduled }.sortedBy { it.startMs }
-    val closed = st.tasks.filter { !it.open }
+    val active = mine.filter { it.open && !it.scheduled }
+    val planned = mine.filter { it.scheduled }.sortedBy { it.startMs }
+    val closed = mine.filter { !it.open }
     Page {
         H1("משימות")
         if (me.isStaff) {
@@ -282,7 +320,7 @@ fun TasksScreen(st: St) {
             Chip("פעילות · ${active.size}", f == "active") { f = "active" }
             Chip("מתוכננות · ${planned.size}", f == "planned") { f = "planned" }
             Chip("סגורות · ${closed.size}", f == "closed") { f = "closed" }
-            Chip("הכל · ${st.tasks.size}", f == "all") { f = "all" }
+            Chip("הכל · ${mine.size}", f == "all") { f = "all" }
         }
         when (f) {
             "planned" -> {
@@ -293,7 +331,7 @@ fun TasksScreen(st: St) {
                 }
             }
             else -> {
-                val l = when (f) { "active" -> active; "closed" -> closed; else -> st.tasks }
+                val l = when (f) { "active" -> active; "closed" -> closed; else -> mine }
                 if (l.isEmpty()) Muted("אין משימות להצגה.")
                 l.forEach { TaskCard(st, it) }
             }
@@ -366,6 +404,7 @@ fun ApproveDialog(st: St, r: Intake, close: () -> Unit) {
     var date by remember { mutableStateOf<LocalDate?>(null) }
     var time by remember { mutableStateOf<java.time.LocalTime?>(null) }
     var dl by remember { mutableStateOf<java.time.LocalDateTime?>(null) }
+    var veh by remember { mutableStateOf<String?>(null) }
     val d = st.dom(r.domainId)
     AlertDialog(
         onDismissRequest = close, containerColor = C.card,
@@ -378,6 +417,7 @@ fun ApproveDialog(st: St, r: Intake, close: () -> Unit) {
                 DateField("תאריך ביצוע", date) { date = it }
                 TimeField("שעת התחלה", time) { time = it }
                 DeadlineField(dl) { dl = it }
+                VehiclePicker(st, r.domainId, veh) { veh = it }
             }
         },
         confirmButton = {
@@ -385,7 +425,7 @@ fun ApproveDialog(st: St, r: Intake, close: () -> Unit) {
                 val err = deadlineError(date ?: L.today(), time, dl)
                 if (err != null) { toast(ctx, err); return@TextButton }
                 close()
-                if (d != null) scope.act(ctx, st, "נוצרה משימה") { Repo.approveIntake(r, d, urg, who, date, time, dl) }
+                if (d != null) scope.act(ctx, st, "נוצרה משימה") { Repo.approveIntake(r, d, urg, who, date, time, dl, veh) }
             }) { Text("אישור") }
         },
         dismissButton = { TextButton(close) { Text("ביטול") } },
@@ -395,71 +435,6 @@ fun ApproveDialog(st: St, r: Intake, close: () -> Unit) {
 // ---------------------------------------------------------------- soldiers
 
 @OptIn(ExperimentalLayoutApi::class)
-@Composable
-fun SoldiersScreen(st: St) {
-    val me = st.me!!
-    var f by remember { mutableStateOf("all") }
-    var show by remember { mutableStateOf<User?>(null) }
-    val scope = st.myDoms().map { it.id }.toSet()
-    val sol = st.users.filter { it.role == "soldier" && it.active && (me.isSuper || it.domainIds.any { d -> d in scope }) }
-    data class P(val u: User, val done: Int, val total: Int, val planned: Int)
-    val ps = sol.map { u ->
-        val ts = st.tasks.filter { it.assigneeId == u.id && it.status !in setOf("cancelled", "rejected") }
-        val now = ts.filter { !it.scheduled }
-        P(u, now.count { it.status == "done" }, now.size, ts.count { it.scheduled })
-    }
-    fun state(p: P) = when { p.total > 0 && p.done >= p.total -> "g"; p.done == 0 -> "r"; else -> "a" }
-    val shown = ps.filter { f == "all" || state(it) == f }
-    Page {
-        H1("מצב החיילים")
-        Muted("ירוק: הושלם הכל · צהוב: בתהליך · אדום: לא הושלם. משימות מתוכננות לא נספרות עד התאריך שלהן.")
-        Chips {
-            Chip("הכל · ${ps.size}", f == "all") { f = "all" }
-            Chip("הושלם · ${ps.count { state(it) == "g" }}", f == "g") { f = "g" }
-            Chip("בתהליך · ${ps.count { state(it) == "a" }}", f == "a") { f = "a" }
-            Chip("לא הושלם · ${ps.count { state(it) == "r" }}", f == "r") { f = "r" }
-        }
-        if (shown.isEmpty()) Muted("אין חיילים להצגה.")
-        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-            shown.forEach { p ->
-                val g = when (state(p)) {
-                    "g" -> listOf(Color(0xFF5E9C80), Color(0xFF2E5E49))
-                    "a" -> listOf(Color(0xFFD6B04E), Color(0xFF7E6120))
-                    else -> listOf(Color(0xFFC0645A), Color(0xFF6E2B25))
-                }
-                Box(
-                    Modifier.padding(6.dp).size(112.dp).background(Brush.linearGradient(g), CircleShape).padding(4.dp)
-                        .background(Color(0xFF111112), CircleShape).clickable { show = p.u },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(p.u.name, color = C.ink, fontSize = 13.sp, textAlign = TextAlign.Center, fontWeight = FontWeight.Medium)
-                        Text("${p.done}/${p.total}", color = g[0], fontWeight = FontWeight.Bold)
-                        if (p.planned > 0) Text("+${p.planned} מתוכננות", color = C.blue, fontSize = 10.sp)
-                    }
-                }
-            }
-        }
-    }
-    show?.let { u ->
-        AlertDialog(
-            onDismissRequest = { show = null }, containerColor = C.card,
-            title = { Text(u.name, color = C.gl) },
-            text = {
-                Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState())) {
-                    val l = st.tasks.filter { it.assigneeId == u.id }
-                    if (l.isEmpty()) Muted("אין משימות.")
-                    l.forEach { t ->
-                        Text(t.title, color = C.ink)
-                        Row(Modifier.padding(bottom = 6.dp)) { TaskTags(st, t) }
-                    }
-                }
-            },
-            confirmButton = { TextButton({ show = null }) { Text("סגירה") } },
-        )
-    }
-}
-
 // ---------------------------------------------------------------- admin (super-admin)
 
 @Composable
@@ -470,11 +445,13 @@ fun AdminScreen(st: St) {
         Chips {
             Chip("משתמשים", sub == "users") { sub = "users" }
             Chip("תחומים", sub == "domains") { sub = "domains" }
+            Chip("רכבים", sub == "vehicles") { sub = "vehicles" }
             Chip("יומן פעילות", sub == "audit") { sub = "audit" }
         }
         when (sub) {
             "users" -> UsersAdmin(st)
             "domains" -> DomainsAdmin(st)
+            "vehicles" -> VehiclesAdmin(st)
             else -> AuditView(st)
         }
     }
@@ -492,6 +469,11 @@ fun UsersAdmin(st: St) {
     var dom by remember { mutableStateOf<String?>(doms.firstOrNull()?.id) }
     var edit by remember { mutableStateOf<User?>(null) }
     var replace by remember { mutableStateOf<User?>(null) }
+    var del by remember { mutableStateOf<User?>(null) }
+    var photoFor by remember { mutableStateOf<User?>(null) }
+    val upload = rememberPhotoUpload(320, 150_000) { _, data ->
+        photoFor?.let { u -> scope.act(ctx, st, "התמונה עודכנה") { Repo.setPhoto(u, data) } }
+    }
     Card {
         H2("משתמש חדש")
         Field("שם מלא", name, { name = it })
@@ -511,18 +493,41 @@ fun UsersAdmin(st: St) {
             }
         }
     }
-    st.users.forEach { u ->
+    st.people.forEach { u ->
         Card(accent = if (u.active) C.gold else C.mut) {
-            Text(u.name + if (u.active) "" else " (מושבת)", color = C.ink, fontWeight = FontWeight.Medium)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Avatar(u, 38); Box(Modifier.padding(4.dp))
+                Text(u.name + if (u.active) "" else " (מושבת)", color = C.ink, fontWeight = FontWeight.Medium)
+            }
             Muted(u.username + " · " + (L.ROLES[u.role] ?: u.role) + (u.domainIds.joinToString(", ") { st.dn(it) }.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""))
             if (u.id != st.me?.id) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 DarkButton("עריכה") { edit = u }
                 if (u.active) DarkButton("החלפת חשבון") { replace = u }
-                DarkButton(if (u.active) "השבתה" else "הפעלה", color = if (u.active) C.er else C.ok) {
+                DarkButton(if (u.active) "השבתה" else "הפעלה", color = if (u.active) C.wa else C.ok) {
                     scope.act(ctx, st, if (u.active) "המשתמש הושבת" else "המשתמש הופעל") { Repo.updateUser(u, mapOf("active" to !u.active)) }
                 }
             }
+            if (u.id != st.me?.id) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                DarkButton("תמונה") { photoFor = u; upload() }
+                DarkButton("מחיקה", color = C.er) { del = u }
+            } else DarkButton("תמונה") { photoFor = u; upload() }
         }
+    }
+    del?.let { u ->
+        val open = st.tasks.filter { it.assigneeId == u.id && it.open }
+        AlertDialog(
+            onDismissRequest = { del = null }, containerColor = C.card,
+            title = { Text("מחיקת " + u.name, color = C.er) },
+            text = {
+                Column {
+                    Text("המשתמש יוסר מהאפליקציה ולא יוכל להיכנס יותר. אי אפשר לבטל את זה.", color = C.ink)
+                    Gap(6)
+                    Muted("${open.size} משימות פתוחות שלו יישארו בלי מבצע, כדי שתקצה אותן מחדש. המשימות שביצע והיסטוריית הפעולות נשמרות עם השם שלו.", 13)
+                }
+            },
+            confirmButton = { TextButton({ del = null; scope.act(ctx, st, "המשתמש נמחק") { Repo.deleteUser(u, open) } }) { Text("מחיקה", color = C.er) } },
+            dismissButton = { TextButton({ del = null }) { Text("ביטול") } },
+        )
     }
     replace?.let { u ->
         var nu by remember(u.id) { mutableStateOf(u.username + "2") }
@@ -653,7 +658,15 @@ fun SettingsScreen(st: St, back: () -> Unit, loggedOut: () -> Unit) {
             Box(Modifier.weight(1f))
             DarkButton("חזרה") { back() }
         }
+        val upload = rememberPhotoUpload(320, 150_000) { _, data -> scope.act(ctx, st, "התמונה עודכנה") { Repo.setPhoto(me, data) } }
         Card {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Avatar(me, 64); Box(Modifier.padding(6.dp))
+                Column {
+                    DarkButton(if (me.photo == null) "הוספת תמונה" else "החלפת תמונה") { upload() }
+                    if (me.photo != null) DarkButton("הסרת תמונה", color = C.er) { scope.act(ctx, st, "התמונה הוסרה") { Repo.setPhoto(me, null) } }
+                }
+            }
             Line("שם", me.name); Line("משתמש", me.username); Line("תפקיד", L.ROLES[me.role] ?: "")
             Line("תחומים", me.domainIds.joinToString(", ") { st.dn(it) })
         }
