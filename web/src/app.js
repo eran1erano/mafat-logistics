@@ -9,6 +9,7 @@ import {
   getFirestore, collection, doc, getDoc, getDocs, query, where, orderBy, limit,
   writeBatch, serverTimestamp,
 } from 'firebase/firestore';
+import { zipSync, strToU8 } from 'fflate';
 
 const CFG = {
   apiKey: 'AIzaSyBis5eE-yPkYeBEaJWFgJnB14P1V8WOvWU',
@@ -32,7 +33,9 @@ const ACT = {
   'task.create': 'יצירת משימה', 'task.status': 'שינוי סטטוס', 'task.update': 'עריכת משימה', 'intake.create': 'בקשה חדשה',
   'intake.approve': 'אישור בקשה', 'intake.reject': 'דחיית בקשה', 'user.create': 'יצירת משתמש', 'user.update': 'עדכון משתמש',
   'domain.create': 'יצירת תחום', 'domain.update': 'עדכון תחום', 'user.replace': 'החלפת חשבון', login: 'כניסה', logout: 'יציאה', 'password.change': 'החלפת סיסמה',
+  'task.file': 'צירוף תמונה', 'user.photo': 'תמונת פרופיל', 'user.delete': 'מחיקת משתמש', 'vehicle.create': 'הוספת רכב', 'vehicle.update': 'עדכון רכב',
 };
+const FUEL = { ok: 'מעל חצי מיכל', refueled: 'תודלק', low: 'חסר דלק' };
 const DOW = ['יום ראשון', 'יום שני', 'יום שלישי', 'יום רביעי', 'יום חמישי', 'יום שישי', 'שבת'];
 
 // ---------------------------------------------------------------- helpers
@@ -72,7 +75,8 @@ const task = d => {
   return {
     id: d.id, title: x.title || '', description: x.description || '', domainId: x.domainId, urgency: x.urgency || 'normal',
     status: x.status || 'new', requiresApproval: !!x.requiresApproval, creatorId: x.creatorId, assigneeId: x.assigneeId || null,
-    startDate: x.startDate || null, startTime: x.startTime || null, deadline: x.deadline || null, note: x.note || '', created: ms(x.created), updated: ms(x.updated), intakeId: x.intakeId || null,
+    startDate: x.startDate || null, startTime: x.startTime || null, deadline: x.deadline || null, note: x.note || '',
+    vehicleId: x.vehicleId || null, fuel: x.fuel || null, staffTask: !!x.staffTask, fuelFor: x.fuelFor || null, p: [x.p0, x.p1, x.p2, x.p3], created: ms(x.created), updated: ms(x.updated), intakeId: x.intakeId || null,
   };
 };
 const isOpen = t => OPEN.includes(t.status);
@@ -100,10 +104,19 @@ function sla(t) {
 }
 
 // ---------------------------------------------------------------- state
-const S = { me: null, doms: [], users: [], tasks: [], intake: [], view: 'home', f: 'active', sf: 'all', sub: 'users', adding: false };
+const S = { me: null, doms: [], users: [], tasks: [], intake: [], vehicles: [], view: 'home', f: 'active', sf: 'all', sr: 'all', stf: 'toMe', sub: 'users', adding: false, rf: {} };
 const dom = id => S.doms.find(d => d.id === id);
 const dn = id => { const d = dom(id); return d ? d.path.map(p => dom(p)?.name).filter(Boolean).join(' › ') : ''; };
-const un = id => !id ? '' : id === S.me?.id ? S.me.name : (S.users.find(u => u.id === id)?.name || '');
+const un = id => { if (!id) return ''; if (id === S.me?.id) return S.me.name; const u = S.users.find(u => u.id === id); return u ? u.name + (u.deleted ? ' (נמחק)' : '') : ''; };
+const veh = id => S.vehicles.find(v => v.id === id);
+const vLabel = v => v ? v.name + ' · ' + v.plate : '';
+const people = () => S.users.filter(u => !u.deleted);
+const staffPeople = () => people().filter(u => u.active && ['superadmin', 'domain_manager'].includes(u.role));
+// a vehicle domain: it or a parent has "רכב" in its name
+const isVehDom = id => !!dom(id)?.path.some(p => (dom(p)?.name || '').includes('רכב'));
+const rootName = id => dom(dom(id)?.path[0])?.name || 'ללא תחום';
+const canManage = t => t.staffTask ? (isSuper() || t.creatorId === S.me.id) : isStaff();
+const kind = t => t.staffTask ? 'משימת סגל' : t.fuelFor ? 'השלמת דלק (אוטומטית)' : t.vehicleId ? 'משימת רכב' : 'משימה';
 const isSuper = () => S.me?.role === 'superadmin';
 const isStaff = () => ['superadmin', 'domain_manager'].includes(S.me?.role);
 const myDoms = () => S.doms.filter(d => !d.hidden && (isSuper() || d.path.some(p => S.me.domainIds.includes(p)))).sort((a, b) => dn(a.id).localeCompare(dn(b.id), 'he'));
@@ -114,7 +127,7 @@ async function loadMe() {
   const d = await getDoc(doc(db, 'users', u.uid));
   if (!d.exists()) return null;
   const x = d.data();
-  return { id: d.id, username: x.username, name: x.name, role: x.role, active: !!x.active, domainIds: x.domainIds || [] };
+  return { id: d.id, username: x.username, name: x.name, role: x.role, active: !!x.active, domainIds: x.domainIds || [], photo: x.photo || null };
 }
 async function load() {
   S.me = await loadMe(); if (!S.me) return;
@@ -123,12 +136,14 @@ async function load() {
   const c = collection(db, 'tasks');
   let docs;
   if (isSuper()) docs = (await getDocs(c)).docs;
-  else if (isStaff()) docs = await scoped(c);
+  else if (isStaff()) docs = [...await scoped(c), ...(await getDocs(query(c, where('assigneeId', '==', S.me.id)))).docs,
+    ...(await getDocs(query(c, where('creatorId', '==', S.me.id), where('staffTask', '==', true)))).docs];
   else docs = (await getDocs(query(c, where('assigneeId', '==', S.me.id)))).docs;
   S.tasks = uniq(docs).map(task).sort((a, b) => b.created - a.created);
   const ci = collection(db, 'intake');
   S.intake = !isStaff() ? [] : uniq(isSuper() ? (await getDocs(ci)).docs : await scoped(ci))
     .map(d => ({ id: d.id, ...d.data(), created: ms(d.data().created) })).sort((a, b) => b.created - a.created);
+  try { S.vehicles = (await getDocs(collection(db, 'vehicles'))).docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.name.localeCompare(b.name, 'he')); } catch (e) { S.vehicles = []; }
 }
 const uniq = docs => [...new Map(docs.map(d => [d.id, d])).values()];
 // Query shape the rules can check: one query per manager domain, on that domain's level.
@@ -177,7 +192,8 @@ const R = {
     b.set(r, {
       title: f.title.trim(), description: (f.description || '').trim(), domainId: f.domain.id, urgency: f.urgency, status: 'new',
       requiresApproval: !!f.requiresApproval, creatorId: auth.currentUser.uid, assigneeId: f.assigneeId || null,
-      startDate: sd, startTime: f.startTime || null, deadline: f.deadline || null, note: '', intakeId: f.intakeId || null, created: serverTimestamp(), updated: serverTimestamp(),
+      startDate: sd, startTime: f.startTime || null, deadline: f.deadline || null,
+      vehicleId: f.vehicleId || null, staffTask: !!f.staffTask, note: '', intakeId: f.intakeId || null, created: serverTimestamp(), updated: serverTimestamp(),
       lastAudit: a, ...pathFields(f.domain),
     });
     if (!b0) await b.commit();
@@ -202,9 +218,9 @@ const R = {
     });
     await b.commit();
   },
-  async approve(i, d, urgency, assigneeId, startDate, startTime, deadline) {
+  async approve(i, d, urgency, assigneeId, startDate, startTime, deadline, vehicleId) {
     const b = writeBatch(db);
-    const tid = await R.createTask({ title: i.title, description: i.details, domain: d, urgency, assigneeId, startDate, startTime, deadline, intakeId: i.id }, b);
+    const tid = await R.createTask({ title: i.title, description: i.details, domain: d, urgency, assigneeId, startDate, startTime, deadline, vehicleId, intakeId: i.id }, b);
     const a = audit(b, 'intake.approve', 'intake', i.id, null, { task_id: tid });
     b.update(doc(db, 'intake', i.id), { status: 'approved', taskId: tid, lastAudit: a });
     await b.commit();
@@ -258,6 +274,61 @@ const R = {
     b.update(doc(db, 'domains', d.id), { ...ch, lastAudit: a });
     await b.commit();
   },
+  async saveVehicle(v, f) {
+    const b = writeBatch(db), r = v ? doc(db, 'vehicles', v.id) : doc(collection(db, 'vehicles'));
+    const a = audit(b, v ? 'vehicle.update' : 'vehicle.create', 'vehicle', r.id, v ? { name: v.name, plate: v.plate, active: v.active } : null, f);
+    b.set(r, { ...f, lastAudit: a });
+    await b.commit();
+  },
+  async files(t) { return (await getDocs(collection(db, 'tasks', t.id, 'files'))).docs.map(d => ({ id: d.id, ...d.data(), created: ms(d.data().created) })).sort((a, b) => a.created - b.created); },
+  // a compressed photo on a task, with the uploader's "unclassified" declaration
+  async addFile(t, name, data) {
+    const b = writeBatch(db), r = doc(collection(db, 'tasks', t.id, 'files'));
+    const a = audit(b, 'task.file', 'task', t.id, null, { file: name, declared_unclassified: true });
+    b.set(r, { name: name.slice(0, 200), mime: 'image/jpeg', data, by: auth.currentUser.uid, created: serverTimestamp(), declared: true, lastAudit: a });
+    await b.commit();
+  },
+  async setPhoto(uid, data) {
+    const b = writeBatch(db), a = audit(b, 'user.photo', 'user', uid, null, { photo: data ? 'set' : 'removed', declared_unclassified: true });
+    b.update(doc(db, 'users', uid), { photo: data, lastAudit: a });
+    await b.commit();
+  },
+  // removed from the app for good; open tasks left without an assignee; history stays
+  async deleteUser(u) {
+    const b = writeBatch(db);
+    for (const t of S.tasks.filter(t => t.assigneeId === u.id && isOpen(t)).slice(0, 400)) {
+      const a = audit(b, 'task.update', 'task', t.id, { assignee_id: u.id }, { assignee_id: null, reason: 'user deleted' });
+      b.update(doc(db, 'tasks', t.id), { assigneeId: null, updated: serverTimestamp(), lastAudit: a });
+    }
+    const a = audit(b, 'user.delete', 'user', u.id, { name: u.name, role: u.role }, { deleted: true });
+    b.update(doc(db, 'users', u.id), { active: false, deleted: true, lastAudit: a });
+    await b.commit();
+  },
+  // end of a vehicle task: fuel report; "low" opens a refuel task for tomorrow in the same batch
+  async finishVehicle(t, to, fuel) {
+    const b = writeBatch(db), a = audit(b, 'task.status', 'task', t.id, t.status, { to, fuel });
+    b.update(doc(db, 'tasks', t.id), { status: to, fuel, updated: serverTimestamp(), lastAudit: a });
+    if (fuel === 'low') {
+      const id = 'fuel_' + t.id, v = veh(t.vehicleId), a2 = audit(b, 'task.create', 'task', id, null, { auto: 'fuel', for: t.id });
+      b.set(doc(db, 'tasks', id), {
+        title: 'השלמת דלק' + (v ? ' – ' + vLabel(v) : ''), description: 'נפתחה אוטומטית: בסיום המשימה "' + t.title + '" דווח שחסר דלק.',
+        domainId: t.domainId, urgency: 'high', status: 'new', requiresApproval: false, creatorId: auth.currentUser.uid,
+        assigneeId: t.assigneeId || auth.currentUser.uid, startDate: addDays(today(), 1), startTime: null, deadline: null,
+        vehicleId: t.vehicleId, staffTask: false, fuelFor: t.id, note: '', intakeId: null, created: serverTimestamp(), updated: serverTimestamp(),
+        lastAudit: a2, p0: t.p[0] ?? null, p1: t.p[1] ?? null, p2: t.p[2] ?? null, p3: t.p[3] ?? null,
+      });
+    }
+    await b.commit();
+  },
+  // same task to another day, with a reason; the deadline moves by the same number of days
+  async postpone(t, day, reason) {
+    const ch = { startDate: day, note: reason };
+    if (t.deadline) {
+      const shift = Math.round((Date.parse(day + 'T12:00:00Z') - Date.parse((t.startDate || today()) + 'T12:00:00Z')) / 86400000);
+      ch.deadline = addDays(t.deadline.slice(0, 10), shift) + 'T' + t.deadline.slice(11, 16);
+    }
+    await R.editTask(t, ch);
+  },
   async changePassword(old, nw) {
     const u = auth.currentUser;
     await reauthenticateWithCredential(u, EmailAuthProvider.credential(u.email, old));
@@ -299,18 +370,23 @@ function tags(t) {
     h += ' ' + (s === 'breach' ? tg('e', t.deadline ? 'באיחור' : 'חריגה ' + p + '%') : s.startsWith('warn') ? tg('w', 'זמן טיפול ' + p + '%') : tg('o', 'תקין ' + p + '%'));
   }
   if (t.deadline && isOpen(t)) h += ' ' + tg(sla(t) === 'breach' ? 'e' : 'w', 'דד ליין: ' + dlLabel(t));
+  if (t.staffTask) h += ' ' + tg('b', 'משימת סגל');
+  if (veh(t.vehicleId)) h += ' ' + tg('', 'רכב: ' + vLabel(veh(t.vehicleId)));
+  if (t.fuel) h += ' ' + tg(t.fuel === 'low' ? 'w' : 'o', 'דלק: ' + FUEL[t.fuel]);
   return h;
 }
 function actions(t) {
   const b = (to, l, p) => `<button class="btn ${p ? 'p' : ''}" data-on="mv|${t.id}|${to}">${l}</button>`, s = t.status;
   let h = '';
-  if (!isStaff() && t.assigneeId === S.me.id) {
+  const m = canManage(t);
+  if (t.assigneeId === S.me.id && (!isStaff() || t.staffTask || !m)) {
     if (s === 'new' || s === 'returned') h += b('in_progress', 'התחלת טיפול', 1);
     if (s === 'in_progress') h += b(t.requiresApproval ? 'pending_approval' : 'done', t.requiresApproval ? 'שליחה לאישור' : 'סימון כהושלמה', 1);
   }
-  if (isStaff()) {
+  if (m) {
     if (s === 'pending_approval') h += b('done', 'אישור', 1) + b('returned', 'החזרה לתיקון');
     if (OPEN.includes(s)) h += b('done', 'השלמה') + b('rejected', 'דחייה') + b('cancelled', 'ביטול');
+    if (OPEN.includes(s) && s !== 'pending_approval') h += `<button class="btn" data-on="ppDlg|${t.id}">העברה ליום אחר</button>`;
   }
   return h;
 }
@@ -344,12 +420,105 @@ function dlErr(sd, st, dl) {
   return null;
 }
 
+// vehicle picker (only in a vehicle domain) and vehicle details for the driver
+function vehField(id, domId, cur) {
+  if (!isVehDom(domId)) return '';
+  const l = S.vehicles.filter(v => v.active || v.id === cur);
+  if (!l.length) return '<p class="m">אין רכבים ברשימה. מנהל-על מוסיף רכבים בניהול › רכבים.</p>';
+  return `<label>רכב (חובה במשימת רכב)</label>${sel(id, [['', 'בחירת רכב'], ...l.map(v => [v.id, vLabel(v)])], cur || '')}`;
+}
+const vehInfo = v => v ? `<div class="card" style="background:#1B1A14"><b style="color:var(--gold)">פרטי הרכב</b><p><span class="m">סוג רכב:</span> ${esc(v.name)}</p><p><span class="m">מספר רכב:</span> ${esc(v.plate)}</p><p><span class="m">קוד רכב:</span> ${esc(v.code)}</p><p><span class="m">קוד דלק:</span> ${esc(v.fuelCode)}</p></div>` : '';
+const avatar = (u, n = 40) => u?.photo ? `<img src="${esc(u.photo)}" alt="" class="av" style="width:${n}px;height:${n}px">`
+  : `<span class="av" style="width:${n}px;height:${n}px;font-size:${Math.round(n / 2.6)}px">${esc((u?.name || '?').split(' ').filter(Boolean).slice(0, 2).map(x => x[0]).join(''))}</span>`;
+
+// reports: the tasks that match the filter
+function repList() {
+  const f = S.rf, from = f.from ? ilMs(f.from) : 0, to = f.to ? ilMs(addDays(f.to, 1)) : Infinity;
+  const roleOf = id => (S.users.find(u => u.id === id) || (S.me.id === id ? S.me : null))?.role;
+  return S.tasks.filter(t => (!f.who || t.assigneeId === f.who || t.creatorId === f.who) && (!f.role || roleOf(t.assigneeId) === f.role)
+    && (!f.root || dom(t.domainId)?.path[0] === f.root) && t.created >= from && t.created < to
+    && (!f.stat || (f.stat === 'open' ? isOpen(t) : f.stat === 'done' ? t.status === 'done' : f.stat === 'late' ? isOpen(t) && sla(t) === 'breach' : ['rejected', 'cancelled'].includes(t.status))));
+}
+const fmtFull = v => v ? new Date(v).toLocaleString('he-IL', { timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+function taskRows(list) {
+  const head = ['מזהה', 'כותרת', 'תיאור', 'סוג משימה', 'תחום ראשי', 'תחום מלא', 'דחיפות', 'סטטוס', 'מבצע', 'תפקיד המבצע', 'נוצרה על ידי', 'נוצרה',
+    'תאריך ביצוע', 'שעת התחלה', 'דד ליין', 'עודכנה', 'זמן טיפול', 'רכב', 'מספר רכב', 'קוד רכב', 'דיווח דלק', 'נדרש אישור מנהל', 'נימוק אחרון', 'מקור (בקשת קליטה)'];
+  return [head, ...list.map(t => {
+    const v = veh(t.vehicleId), who = S.users.find(u => u.id === t.assigneeId) || (S.me.id === t.assigneeId ? S.me : null), s0 = sla(t);
+    return [t.id, t.title, t.description, kind(t), rootName(t.domainId), dn(t.domainId), UR[t.urgency], ST[t.status], un(t.assigneeId), who ? ROLES[who.role] : '',
+      un(t.creatorId), fmtFull(t.created), t.startDate ? fmtDay(t.startDate) : 'מיידי', t.startTime || '', t.deadline ? fmtDay(t.deadline.slice(0, 10)) + ' ' + t.deadline.slice(11, 16) : '',
+      fmtFull(t.updated), scheduled(t) ? 'מתוכננת' : (s0 === 'breach' ? 'חריגה' : s0.startsWith('warn') ? 'מתקרבת' : 'תקין') + ' ' + slaPct(t) + '%',
+      v?.name || '', v?.plate || '', v?.code || '', FUEL[t.fuel] || '', t.requiresApproval ? 'כן' : 'לא', t.note, t.intakeId ? 'כן' : ''];
+  })];
+}
+async function allSheets() {
+  const out = [['משימות', taskRows(S.tasks)],
+    ['משתמשים', [['שם', 'שם משתמש', 'תפקיד', 'תחומים', 'מצב'], ...S.users.map(u => [u.name, u.username, ROLES[u.role], u.domainIds.map(dn).join(', '), u.deleted ? 'נמחק' : u.active ? 'פעיל' : 'מושבת'])]],
+    ['רכבים', [['סוג רכב', 'מספר רכב', 'קוד רכב', 'קוד דלק', 'פעיל'], ...S.vehicles.map(v => [v.name, v.plate, v.code, v.fuelCode, v.active ? 'כן' : 'לא'])]],
+    ['בקשות קליטה', [['כותרת', 'פירוט', 'מקור', 'תחום', 'סטטוס', 'נפתחה על ידי', 'נפתחה', 'נימוק החלטה'], ...S.intake.map(i => [i.title, i.details, i.source, dn(i.domainId), { new: 'חדשה', approved: 'אושרה', rejected: 'נדחתה' }[i.status] || i.status, un(i.createdBy), fmtFull(i.created), i.decisionNote])]],
+    ['תחומים', [['תחום', 'נתיב מלא', 'מוסתר'], ...S.doms.map(d => [d.name, dn(d.id), d.hidden ? 'כן' : 'לא'])]]];
+  if (isSuper()) {
+    const l = (await getDocs(query(collection(db, 'audit'), orderBy('ts', 'desc'), limit(300)))).docs.map(d => d.data());
+    out.push(['יומן פעילות', [['זמן', 'משתמש', 'פעולה', 'סוג', 'מזהה', 'לפני', 'אחרי'], ...l.map(r => [fmtFull(ms(r.ts)), un(r.uid), ACT[r.action] || r.action, r.entity, r.entityId, r.before || '', r.after || ''])]]);
+  }
+  return out;
+}
+// minimal .xlsx writer: text cells, right-to-left sheets, bold frozen header with filter
+function xlsx(sheets) {
+  const x = v => String(v ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const col = i => { let n = i + 1, r = ''; while (n > 0) { const m = (n - 1) % 26; r = String.fromCharCode(65 + m) + r; n = Math.floor((n - 1) / 26); } return r; };
+  const H = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  const f = {
+    '[Content_Types].xml': H + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' + sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('') + '</Types>',
+    '_rels/.rels': H + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+    'xl/workbook.xml': H + '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + sheets.map(([n], i) => `<sheet name="${x(n.slice(0, 31))}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('') + '</sheets></workbook>',
+    'xl/_rels/workbook.xml.rels': H + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('') + `<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`,
+    'xl/styles.xml': H + '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Arial"/></font><font><b/><sz val="11"/><name val="Arial"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>',
+  };
+  sheets.forEach(([, rows], i) => {
+    const w = rows[0]?.length || 0;
+    f[`xl/worksheets/sheet${i + 1}.xml`] = H + '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView rightToLeft="1" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>'
+      + Array.from({ length: w }, (_, c) => `<col min="${c + 1}" max="${c + 1}" width="18" customWidth="1"/>`).join('') + '</cols><sheetData>'
+      + rows.map((r, ri) => `<row r="${ri + 1}">` + r.map((v, c) => `<c r="${col(c)}${ri + 1}" t="inlineStr"${ri ? '' : ' s="1"'}><is><t xml:space="preserve">${x(v)}</t></is></c>`).join('') + '</row>').join('')
+      + '</sheetData>' + (rows.length > 1 && w ? `<autoFilter ref="A1:${col(w - 1)}${rows.length}"/>` : '') + '</worksheet>';
+  });
+  const z = {}; for (const k in f) z[k] = strToU8(f[k]);
+  return new Blob([zipSync(z)], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+}
+function download(blob, name) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+}
+const stamp = () => today() + '_' + new Date().toLocaleTimeString('he-IL', { timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit' }).replace(':', '');
+
+// photos: shrink in the browser (canvas) and store inline as JPEG
+function shrink(file, maxDim, maxLen) {
+  return new Promise((res, rej) => {
+    if (!/^image\//.test(file.type)) return rej(appErr('הקובץ שנבחר אינו תמונה'));
+    const fr = new FileReader();
+    fr.onerror = () => rej(appErr('לא ניתן לקרוא את התמונה'));
+    fr.onload = () => {
+      const img = new Image();
+      img.onerror = () => rej(appErr('לא ניתן לקרוא את התמונה'));
+      img.onload = () => {
+        const k = Math.min(1, maxDim / Math.max(img.width, img.height)), c = document.createElement('canvas');
+        c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        for (let q = 0.8; q >= 0.25; q -= 0.1) { const d = c.toDataURL('image/jpeg', q); if (d.length <= maxLen) return res(d); }
+        rej(appErr('התמונה גדולה מדי'));
+      };
+      img.src = fr.result;
+    };
+    fr.readAsDataURL(file);
+  });
+}
+
 function dialog(html) { const d = $('#dlg'); d.innerHTML = html + `<div style="margin-top:12px"><button class="btn" data-on="closeDlg">סגירה</button></div>`; d.showModal(); }
 const closeDlg = () => $('#dlg').close();
 
 // ---------------------------------------------------------------- screens
-const NAV = () => [['home', 'מסך הבית'], ['tasks', 'משימות'], ['intake', 'תיבת קליטה'],
-  ...(isStaff() ? [['soldiers', 'מצב החיילים']] : []), ...(isSuper() ? [['admin', 'ניהול']] : []), ['settings', 'הגדרות']];
+const NAV = () => [['home', 'מסך הבית'], ['tasks', 'משימות'], ...(isStaff() ? [['staff', 'משימות סגל']] : []), ['intake', 'תיבת קליטה'],
+  ...(isStaff() ? [['soldiers', 'חיילים וסגל'], ['reports', 'דוחות']] : []), ...(isSuper() ? [['admin', 'ניהול']] : []), ['settings', 'הגדרות']];
 
 function login(setup) {
   $('#v').innerHTML = `<div class="login"><div class="box"><img src="/logo_mpt.png" width="130" alt="מפא״ת">
@@ -397,24 +566,25 @@ const V = {
     ${planned.length ? '<h2 style="margin-top:16px">מתוכננות בקרוב</h2>' + taskList(planned.slice(0, 5)) : ''}`;
   },
   tasks() {
-    const active = S.tasks.filter(t => isOpen(t) && !scheduled(t)), planned = S.tasks.filter(scheduled).sort((a, b) => startMs(a) - startMs(b)), closed = S.tasks.filter(t => !isOpen(t));
+    const mine = S.tasks.filter(t => !t.staffTask);
+    const active = mine.filter(t => isOpen(t) && !scheduled(t)), planned = mine.filter(scheduled).sort((a, b) => startMs(a) - startMs(b)), closed = mine.filter(t => !isOpen(t));
     const fc = (k, l) => `<button class="fc ${S.f === k ? 'on' : ''}" data-on="setF|${k}">${l}</button>`;
     let list;
     if (S.f === 'planned') {
       const g = {}; planned.forEach(t => (g[t.startDate] ||= []).push(t));
       list = planned.length ? Object.entries(g).map(([d, l]) => `<div class="dg">${dayLabel(d)} · ${dowOf(d)}</div>` + taskList(l)).join('') : '<p class="m">אין משימות מתוכננות. אפשר לקבוע תאריך עתידי כשיוצרים משימה.</p>';
     } else {
-      const l = S.f === 'active' ? active : S.f === 'closed' ? closed : S.tasks;
+      const l = S.f === 'active' ? active : S.f === 'closed' ? closed : mine;
       list = l.length ? taskList(l) : '<p class="m">אין משימות להצגה.</p>';
     }
     const doms = myDoms();
     const form = !isStaff() ? '' : S.adding ? card(`<h2>משימה חדשה</h2><label>כותרת</label><input id="nt"><label>פירוט (לא חובה)</label><textarea id="ndesc" rows="2"></textarea>
       <div class="g c2"><div><label>תחום</label>${sel('nd', domOpts(doms), doms[0]?.id)}</div><div><label>דחיפות</label>${sel('nu', Object.entries(UR), 'normal')}</div>
-      <div><label>מבצע</label><span id="naw">${sel('na', [['', 'ללא'], ...assignable(doms[0]).map(u => [u.id, u.name])], '')}</span></div><div>${dateField('ndate', null)}</div><div>${timeField('ntime', null)}</div><div>${dlField('ndl', null)}</div></div>
+      <div><label>מבצע</label><span id="naw">${sel('na', [['', 'ללא'], ...assignable(doms[0]).map(u => [u.id, u.name])], '')}</span></div><div>${dateField('ndate', null)}</div><div>${timeField('ntime', null)}</div><div>${dlField('ndl', null)}</div><div id="nvw">${vehField('nv', doms[0]?.id, null)}</div></div>
       <label><input type="checkbox" id="nr" style="width:auto"> נדרש אישור מנהל לסגירה</label><button class="btn p" data-on="newTask">יצירת משימה</button> <button class="btn" data-on="S_adding|false">ביטול</button>`)
       : `<button class="btn p" data-on="S_adding|true">+ משימה חדשה</button>`;
-    $('#main').innerHTML = `<h1>משימות</h1>${form}<div class="fcs">${fc('active', 'פעילות · ' + active.length)}${fc('planned', 'מתוכננות · ' + planned.length)}${fc('closed', 'סגורות · ' + closed.length)}${fc('all', 'הכל · ' + S.tasks.length)}</div>${list}`;
-    const nd = $('#nd'); if (nd) nd.onchange = () => { $('#naw').innerHTML = sel('na', [['', 'ללא'], ...assignable(dom(nd.value)).map(u => [u.id, u.name])], ''); };
+    $('#main').innerHTML = `<h1>משימות</h1>${form}<div class="fcs">${fc('active', 'פעילות · ' + active.length)}${fc('planned', 'מתוכננות · ' + planned.length)}${fc('closed', 'סגורות · ' + closed.length)}${fc('all', 'הכל · ' + mine.length)}</div>${list}`;
+    const nd = $('#nd'); if (nd) nd.onchange = () => { $('#naw').innerHTML = sel('na', [['', 'ללא'], ...assignable(dom(nd.value)).map(u => [u.id, u.name])], ''); $('#nvw').innerHTML = vehField('nv', nd.value, null); };
   },
   intake() {
     const doms = myDoms().length ? myDoms() : S.doms.filter(d => !d.hidden);
@@ -426,17 +596,54 @@ const V = {
       ${r.status === 'new' ? `<div style="margin-top:8px"><button class="btn p" data-on="apDlg|${r.id}">אישור והפיכה למשימה</button><button class="btn" data-on="rj|${r.id}">דחייה</button></div>` : ''}`)).join('') : ''}`;
   },
   soldiers() {
-    const scope = new Set(myDoms().map(d => d.id));
-    const ps = S.users.filter(u => u.role === 'soldier' && u.active && (isSuper() || u.domainIds.some(d => scope.has(d)))).map(u => {
+    const ps = people().filter(u => u.active && (S.sr === 'all' || u.role === S.sr)).map(u => {
       const ts = S.tasks.filter(t => t.assigneeId === u.id && !['cancelled', 'rejected'].includes(t.status)), now = ts.filter(t => !scheduled(t));
       return { u, done: now.filter(t => t.status === 'done').length, total: now.length, planned: ts.filter(scheduled).length };
     });
-    const st = p => p.total && p.done >= p.total ? 'g' : p.done === 0 ? 'r' : 'a', c = k => ps.filter(p => st(p) === k).length;
+    // green: nothing pending (no tasks or all done) · amber: some done · red: none done yet
+    const st = p => p.done >= p.total ? 'g' : p.done === 0 ? 'r' : 'a', c = k => ps.filter(p => st(p) === k).length;
     const fc = (k, l) => `<button class="fc ${S.sf === k ? 'on' : ''}" data-on="setSF|${k}">${l}</button>`;
-    const sh = ps.filter(p => S.sf === 'all' || st(p) === S.sf);
-    $('#main').innerHTML = `<h1>מצב החיילים</h1><p class="m">ירוק: הושלם הכל · צהוב: בתהליך · אדום: לא הושלם. משימות מתוכננות לא נספרות עד התאריך שלהן.</p>
-    <div class="fcs">${fc('all', 'הכל · ' + ps.length)}${fc('g', 'הושלם · ' + c('g'))}${fc('a', 'בתהליך · ' + c('a'))}${fc('r', 'לא הושלם · ' + c('r'))}</div>
-    <div class="hg">${sh.map(p => `<div class="hx ${st(p)}" data-on="solDlg|${p.u.id}" style="cursor:pointer"><div class="in"><b>${esc(p.u.name)}</b><span>${p.done}/${p.total}</span>${p.planned ? `<span style="color:#7FA7D9;font-size:10px">+${p.planned} מתוכננות</span>` : ''}</div></div>`).join('')}</div>`;
+    const rc = (k, l) => `<button class="fc ${S.sr === k ? 'on' : ''}" data-on="setSR|${k}">${l}</button>`;
+    const ord = { r: 0, a: 1, g: 2 };
+    const sh = ps.filter(p => S.sf === 'all' || st(p) === S.sf).sort((x, y) => ord[st(x)] - ord[st(y)] || x.u.name.localeCompare(y.u.name, 'he'));
+    $('#main').innerHTML = `<h1>מצב החיילים והסגל</h1><p class="m">לכל אחד: משימות / בוצעו. ירוק: אין משימות פתוחות · צהוב: בתהליך · אדום: עוד לא ביצע.</p>
+    <div class="fcs">${fc('all', 'כולם · ' + ps.length)}${fc('g', 'ירוק · ' + c('g'))}${fc('a', 'בתהליך · ' + c('a'))}${fc('r', 'לא ביצע · ' + c('r'))}</div>
+    <div class="fcs">${rc('all', 'כל התפקידים')}${Object.entries(ROLES).map(([k, v]) => rc(k, v)).join('')}</div>
+    <div class="hg">${sh.map(p => `<div style="text-align:center;width:124px;cursor:pointer" data-on="solDlg|${p.u.id}"><div class="hx ${st(p)}" style="margin:auto"><div class="in">${p.u.photo ? `<img src="${esc(p.u.photo)}" alt="" class="av" style="width:36px;height:36px">` : ''}<span style="font-size:20px;font-weight:700">${p.total}/${p.done}</span><span style="font-size:9px;color:var(--mut)">משימות/בוצעו</span></div></div>
+      <b style="font-size:13px">${esc(p.u.name)}</b>${p.u.role !== 'soldier' ? `<div style="color:var(--gold);font-size:11px">${ROLES[p.u.role]}</div>` : ''}${p.planned ? `<div style="color:#7FA7D9;font-size:10px">+${p.planned} מתוכננות</div>` : ''}</div>`).join('') || '<p class="m">אין אנשים להצגה.</p>'}</div>`;
+  },
+  staff() {
+    const all = S.tasks.filter(t => t.staffTask), toMe = all.filter(t => t.assigneeId === S.me.id && isOpen(t)), fromMe = all.filter(t => t.creatorId === S.me.id && isOpen(t)), open = all.filter(isOpen);
+    const fc = (k, l) => `<button class="fc ${S.stf === k ? 'on' : ''}" data-on="setSTF|${k}">${l}</button>`;
+    const l = { toMe, fromMe, open, all }[S.stf];
+    const doms = myDoms();
+    const form = S.adding ? card(`<h2>משימת סגל חדשה</h2><label>כותרת</label><input id="nt"><label>פירוט (לא חובה)</label><textarea id="ndesc" rows="2"></textarea>
+      <div class="g c2"><div><label>תחום</label>${sel('nd', domOpts(doms), doms[0]?.id)}</div><div><label>דחיפות</label>${sel('nu', Object.entries(UR), 'normal')}</div>
+      <div><label>למי (איש סגל)</label>${sel('na', [['', 'בחירה'], ...staffPeople().map(u => [u.id, u.name + ' · ' + ROLES[u.role]])], '')}</div><div>${dateField('ndate', null)}</div><div>${timeField('ntime', null)}</div><div>${dlField('ndl', null)}</div><div id="nvw">${vehField('nv', doms[0]?.id, null)}</div></div>
+      <label><input type="checkbox" id="nr" style="width:auto"> נדרש אישור לסגירה</label><button class="btn p" data-on="newTask|staff">יצירת משימה</button> <button class="btn" data-on="S_addingStaff|false">ביטול</button>`)
+      : `<button class="btn p" data-on="S_addingStaff|true">+ משימת סגל חדשה</button>`;
+    $('#main').innerHTML = `<h1>ניהול משימות סגל</h1><p class="m">משימות בין אנשי הסגל: מנהל נותן משימה למנהל אחר, גם מתחום אחר. חיילים לא רואים את המשימות האלה.</p>${form}
+      <div class="fcs">${fc('toMe', 'אליי · ' + toMe.length)}${fc('fromMe', 'נתתי · ' + fromMe.length)}${fc('open', 'פתוחות · ' + open.length)}${fc('all', 'הכל · ' + all.length)}</div>${l.length ? taskList(l) : '<p class="m">אין משימות סגל להצגה.</p>'}`;
+    const nd = $('#nd'); if (nd) nd.onchange = () => { $('#nvw').innerHTML = vehField('nv', nd.value, null); };
+  },
+  reports() {
+    const f = S.rf, list = repList();
+    const roots = S.doms.filter(d => !d.parentId);
+    const bars = (rows, cls) => rows.length ? rows.map(([k, n]) => `<div class="bar"><div class="bl"><span>${esc(k)}</span><span class="m">${n} · ${Math.round(n * 100 / Math.max(1, list.length))}%</span></div><div class="bt"><i class="${cls}" style="width:${Math.round(n * 100 / Math.max(...rows.map(r => r[1])))}%"></i></div></div>`).join('') : '<p class="m">אין נתונים.</p>';
+    const cnt = fn => Object.entries(list.reduce((m, t) => { const k = fn(t); m[k] = (m[k] || 0) + 1; return m; }, {})).sort((a, b) => b[1] - a[1]);
+    const done = list.filter(t => t.status === 'done').length, late = list.filter(t => isOpen(t) && sla(t) === 'breach').length;
+    $('#main').innerHTML = `<h1>דוחות וניתוח</h1>${S.me.role === 'domain_manager' ? '<p class="m">מוצגות המשימות של התחומים שלך ומשימות הסגל שלך.</p>' : ''}
+    ${card(`<h2>סינון</h2><div class="g c2"><div><label>אדם (מבצע או יוצר)</label>${sel('rw', [['', 'כולם'], ...S.users.map(u => [u.id, u.name + ' · ' + ROLES[u.role] + (u.deleted ? ' (נמחק)' : '')])], f.who || '')}</div>
+      <div><label>תפקיד המבצע</label>${sel('rr', [['', 'כל התפקידים'], ...Object.entries(ROLES)], f.role || '')}</div>
+      <div><label>תחום</label>${sel('rd', [['', 'כל התחומים'], ...roots.map(d => [d.id, d.name])], f.root || '')}</div>
+      <div><label>סטטוס</label>${sel('rs', [['', 'הכל'], ['open', 'פתוחות'], ['late', 'בחריגה / באיחור'], ['done', 'הושלמו'], ['other', 'נדחו / בוטלו']], f.stat || '')}</div>
+      <div><label>מתאריך (יצירה)</label><input type="date" id="rf1" value="${f.from || ''}"></div><div><label>עד תאריך</label><input type="date" id="rf2" value="${f.to || ''}"></div></div>
+      <button class="btn p" data-on="repApply">החלת סינון</button> <button class="btn" data-on="repClear">ניקוי</button>
+      <p style="color:var(--gl);font-weight:700">${list.length} משימות בסינון</p>
+      <button class="btn p" data-on="xlsFiltered">ייצוא הסינון לאקסל</button> <button class="btn" data-on="xlsAll">ייצוא כל המידע לאקסל</button>`)}
+    <div class="g c2">${card('<h2>לפי תחום</h2>' + bars(cnt(t => rootName(t.domainId)), 'g'))}${card('<h2>לפי סוג משימה</h2>' + bars(cnt(kind), 'b'))}
+    ${card('<h2>לפי סטטוס</h2>' + bars(cnt(t => scheduled(t) ? 'מתוכננת' : ST[t.status]), 'o'))}${card('<h2>לפי מבצע (10 המובילים)</h2>' + bars(cnt(t => un(t.assigneeId) || 'ללא מבצע').slice(0, 10), 'w'))}</div>
+    ${card(`<h2>תמונת מצב</h2><p>הושלמו: ${done} מתוך ${list.length}${list.length ? ' (' + Math.round(done * 100 / list.length) + '%)' : ''}</p><p>פתוחות בחריגה / באיחור: ${late}</p><p>דיווחי חוסר דלק: ${list.filter(t => t.fuel === 'low').length}</p>`)}`;
   },
   admin() {
     const fc = (k, l) => `<button class="fc ${S.sub === k ? 'on' : ''}" data-on="setSub|${k}">${l}</button>`;
@@ -446,18 +653,26 @@ const V = {
       h = card(`<h2>משתמש חדש</h2><div class="g c2"><div><label>שם מלא</label><input id="xn"></div><div><label>שם משתמש (אותיות באנגלית וספרות)</label><input id="xu" autocapitalize="none"></div>
         <div><label>סיסמה ראשונית (10 תווים לפחות)</label><input id="xp" type="password" autocomplete="new-password"></div><div><label>תפקיד</label>${sel('xr', Object.entries(ROLES), 'soldier')}</div>
         <div><label>תחום</label>${sel('xd', [['', 'ללא'], ...domOpts(vis)], vis[0]?.id)}</div></div><button class="btn p" data-on="newUser">יצירה</button>`)
-        + S.users.map(u => card(`<b>${esc(u.name)}${u.active ? '' : ' (מושבת)'}</b><p class="m">${esc(u.username)} · ${ROLES[u.role]}${u.domainIds.length ? ' · ' + esc(u.domainIds.map(dn).join(', ')) : ''}</p>
-        ${u.id !== S.me.id ? `<button class="btn" data-on="userDlg|${u.id}">עריכה</button>${u.active ? `<button class="btn" data-on="repDlg|${u.id}">החלפת חשבון</button>` : ''}<button class="btn" data-on="tgl|${u.id}">${u.active ? 'השבתה' : 'הפעלה'}</button>` : ''}`)).join('');
+        + people().map(u => card(`<div style="display:flex;gap:10px;align-items:center">${avatar(u, 38)}<b>${esc(u.name)}${u.active ? '' : ' (מושבת)'}</b></div><p class="m">${esc(u.username)} · ${ROLES[u.role]}${u.domainIds.length ? ' · ' + esc(u.domainIds.map(dn).join(', ')) : ''}</p>
+        ${u.id !== S.me.id ? `<button class="btn" data-on="userDlg|${u.id}">עריכה</button>${u.active ? `<button class="btn" data-on="repDlg|${u.id}">החלפת חשבון</button>` : ''}<button class="btn" data-on="tgl|${u.id}">${u.active ? 'השבתה' : 'הפעלה'}</button><button class="btn" data-on="upStart|user|${u.id}">תמונה</button><button class="btn" style="color:#E08A7E" data-on="delDlg|${u.id}">מחיקה</button>` : `<button class="btn" data-on="upStart|user|${u.id}">תמונה</button>`}`)).join('');
     } else if (S.sub === 'domains') {
       h = card(`<h2>תחום חדש</h2><label>שם התחום</label><input id="dn"><label>מתחת לתחום</label>${sel('dp', [['', 'ללא (תחום ראשי)'], ...domOpts(vis.filter(d => d.path.length < 4))], '')}<button class="btn p" data-on="newDom">הוספה</button>`)
         + all.map(d => `<div style="margin-inline-start:${(d.path.length - 1) * 18}px">${card(`<b>${esc(d.name)}${d.hidden ? ' (מוסתר)' : ''}</b><p class="m">רמה ${d.path.length}</p>
         <button class="btn" data-on="renDom|${d.id}">שינוי שם</button><button class="btn" data-on="hideDom|${d.id}">${d.hidden ? 'הצגה' : 'הסתרה'}</button>`)}</div>`).join('');
+    } else if (S.sub === 'vehicles') {
+      const e = S.editV ? veh(S.editV) : null;
+      h = `<p class="m">משימה בתחום שיש בשמו "רכב" (וכל תת־תחום שלו) מחייבת בחירת רכב. הנהג רואה את פרטי הרכב במשימה.</p>`
+        + card(`<h2>${e ? 'עריכת רכב' : 'רכב חדש'}</h2><div class="g c2"><div><label>סוג רכב</label><input id="vn" value="${esc(e?.name || '')}"></div><div><label>מספר רכב</label><input id="vp" value="${esc(e?.plate || '')}"></div>
+          <div><label>קוד רכב</label><input id="vc" value="${esc(e?.code || '')}"></div><div><label>קוד דלק</label><input id="vf" value="${esc(e?.fuelCode || '')}"></div></div>
+          <button class="btn p" data-on="vSave">${e ? 'שמירה' : 'הוספה'}</button>${e ? ' <button class="btn" data-on="vEdit|">ביטול</button>' : ''}`)
+        + (S.vehicles.length ? S.vehicles.map(v => card(`<b>${esc(v.name)}${v.active ? '' : ' (לא פעיל)'}</b><p class="m">מספר: ${esc(v.plate)} · קוד רכב: ${esc(v.code)} · קוד דלק: ${esc(v.fuelCode)}</p>
+          <button class="btn" data-on="vEdit|${v.id}">עריכה</button><button class="btn" data-on="vTgl|${v.id}">${v.active ? 'הוצאה משימוש' : 'החזרה לשימוש'}</button>`)).join('') : '<p class="m">אין רכבים.</p>');
     } else h = '<div id="aud"><p class="m">טוען...</p></div>';
-    $('#main').innerHTML = `<h1>ניהול</h1><div class="fcs">${fc('users', 'משתמשים')}${fc('domains', 'תחומים')}${fc('audit', 'יומן פעילות')}</div>${h}`;
+    $('#main').innerHTML = `<h1>ניהול</h1><div class="fcs">${fc('users', 'משתמשים')}${fc('domains', 'תחומים')}${fc('vehicles', 'רכבים')}${fc('audit', 'יומן פעילות')}</div>${h}`;
     if (S.sub === 'audit') loadAudit();
   },
   settings() {
-    $('#main').innerHTML = `<h1>הגדרות</h1>${card(`<p>שם: ${esc(S.me.name)}</p><p>משתמש: ${esc(S.me.username)}</p><p>תפקיד: ${ROLES[S.me.role]}</p><p>תחומים: ${esc(S.me.domainIds.map(dn).join(', '))}</p>`)}
+    $('#main').innerHTML = `<h1>הגדרות</h1>${card(`<div style="display:flex;gap:12px;align-items:center">${avatar(S.me, 64)}<button class="btn" data-on="upStart|user|${S.me.id}">${S.me.photo ? 'החלפת תמונה' : 'הוספת תמונה'}</button>${S.me.photo ? `<button class="btn" data-on="rmPhoto">הסרת תמונה</button>` : ''}</div><p>שם: ${esc(S.me.name)}</p><p>משתמש: ${esc(S.me.username)}</p><p>תפקיד: ${ROLES[S.me.role]}</p><p>תחומים: ${esc(S.me.domainIds.map(dn).join(', '))}</p>`)}
     ${card(`<h2>החלפת סיסמה</h2><label>סיסמה נוכחית</label><input id="po" type="password" autocomplete="current-password"><label>סיסמה חדשה (10 תווים לפחות)</label><input id="pn" type="password" autocomplete="new-password"><label>אימות</label><input id="pn2" type="password" autocomplete="new-password"><button class="btn p" data-on="chPw">החלפה</button>`)}
     ${card(`<h2>התקנה באייפון</h2><p class="m">בספארי: כפתור השיתוף, ואז "הוספה למסך הבית". באנדרואיד מומלץ להשתמש באפליקציה.</p><p class="m">באתר אין התראות כשהוא סגור. משימות חדשות מופיעות כשנכנסים.</p>`)}
     <p class="m">מערכת בלמ״ס בלבד</p>`;
@@ -473,10 +688,79 @@ async function loadAudit() {
 
 // ---------------------------------------------------------------- handlers
 Object.assign(window, {
-  setF: k => { S.f = k; V.tasks(); }, setSF: k => { S.sf = k; V.soldiers(); }, setSub: k => { S.sub = k; V.admin(); },
-  S_adding: v => { S.adding = v; V.tasks(); },
+  setF: k => { S.f = k; V.tasks(); }, setSF: k => { S.sf = k; V.soldiers(); }, setSR: k => { S.sr = k; V.soldiers(); }, setSub: k => { S.sub = k; V.admin(); },
+  setSTF: k => { S.stf = k; V.staff(); },
+  S_adding: v => { S.adding = v; V.tasks(); }, S_addingStaff: v => { S.adding = v; V.staff(); },
+  fuelGo(id, to) {
+    const f = document.querySelector('input[name=fuel]:checked')?.value; if (!f) return say('יש לבחור תשובה');
+    const t = S.tasks.find(x => x.id === id);
+    closeDlg(); act(() => R.finishVehicle(t, to, f), f === 'low' ? 'הסטטוס עודכן. נפתחה משימת השלמת דלק למחר' : 'הסטטוס עודכן');
+  },
+  ppDlg(id) {
+    const t = S.tasks.find(x => x.id === id);
+    dialog(`<h2>העברה ליום אחר</h2><b>${esc(t.title)}</b><p class="m">המשימה נשארת אותה משימה, עם ההיסטוריה שלה. זמן הטיפול מתחיל מחדש ביום החדש${t.deadline ? ', והדד ליין זז באותו מספר ימים' : ''}.</p>
+      <label>ליום</label><input type="date" id="ppd" min="${today()}" value="${addDays(today(), 1)}"><label>סיבה מוצדקת (חובה)</label><textarea id="ppr" rows="2"></textarea><button class="btn p" data-on="ppGo|${id}">העברה</button>`);
+  },
+  ppGo(id) {
+    const d = $('#ppd').value, r = $('#ppr').value.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || d < today()) return say('יש לבחור תאריך');
+    if (!r) return say('נדרשת סיבה');
+    closeDlg(); act(() => R.postpone(S.tasks.find(x => x.id === id), d, r), 'המשימה הועברה ל־' + fmtDay(d));
+  },
+  // upload: declaration first (automatic), then the file picker
+  upStart(kindArg, id) {
+    S._up = { kind: kindArg, id };
+    dialog(`<h2 style="color:#EBC25E">הצהרה לפני העלאה</h2><p>המערכת מאושרת לחומר בלתי מסווג (בלמ״ס) בלבד.</p><p class="m">אין להעלות מסמכים, צילומי מסך או תמונות שמכילים מידע מסווג, מיקומים רגישים או פרטים אישיים שאינם נדרשים.</p>
+      <label class="rad"><input type="checkbox" id="decl"> <b>אני מצהיר שהחומר שאני מעלה הוא בלתי מסווג</b></label>
+      <input type="file" id="upf" accept="image/*" style="display:none" data-change="upFile"><button class="btn p" data-on="upPick">המשך לבחירת תמונה</button>`);
+  },
+  upPick() { if (!$('#decl').checked) return say('יש לסמן את ההצהרה'); $('#upf').click(); },
+  async upFile() {
+    const file = $('#upf').files[0], u = S._up; if (!file || !u) return;
+    closeDlg();
+    try {
+      if (u.kind === 'task') {
+        const t = S.tasks.find(x => x.id === u.id), d = await shrink(file, 1600, 850000);
+        await act(() => R.addFile(t, 'תמונה_' + stamp() + '.jpg', d), 'התמונה צורפה');
+        window.openTask(u.id);
+      } else {
+        const d = await shrink(file, 320, 150000);
+        await act(() => R.setPhoto(u.id, d), 'התמונה עודכנה');
+      }
+    } catch (e) { say(heb(e)); }
+  },
+  rmPhoto() { act(() => R.setPhoto(S.me.id, null), 'התמונה הוסרה'); },
+  bigImg(fid, tid) {
+    const f = (S._files || []).find(x => x.id === fid); if (!f) return;
+    dialog(`<img src="${esc(f.data)}" alt="" style="width:100%;border-radius:12px"><p class="m">${esc(un(f.by) + ' · ' + fmtTime(f.created) + ' · הוצהר כבלמ״ס')}</p><button class="btn" data-on="openTask|${tid}">חזרה למשימה</button>`);
+  },
+  delDlg(id) {
+    const u = S.users.find(x => x.id === id), n = S.tasks.filter(t => t.assigneeId === id && isOpen(t)).length;
+    dialog(`<h2 style="color:#E08A7E">מחיקת ${esc(u.name)}</h2><p>המשתמש יוסר מהאפליקציה ולא יוכל להיכנס יותר. אי אפשר לבטל את זה.</p>
+      <p class="m">${n} משימות פתוחות שלו יישארו בלי מבצע, כדי שתקצה אותן מחדש. המשימות שביצע והיסטוריית הפעולות נשמרות עם השם שלו.</p><button class="btn p" data-on="delGo|${id}">מחיקה</button>`);
+  },
+  delGo(id) { closeDlg(); act(() => R.deleteUser(S.users.find(x => x.id === id)), 'המשתמש נמחק'); },
+  vEdit(id) { S.editV = id || null; V.admin(); },
+  vSave() {
+    const f = { name: $('#vn').value.trim(), plate: $('#vp').value.trim(), code: $('#vc').value.trim(), fuelCode: $('#vf').value.trim() };
+    if (!f.name || !f.plate) return say('חסרים סוג רכב או מספר רכב');
+    const v = S.editV ? veh(S.editV) : null; S.editV = null;
+    act(() => R.saveVehicle(v, { ...f, active: v ? v.active !== false : true }), v ? 'הרכב עודכן' : 'הרכב נוסף');
+  },
+  vTgl(id) { const v = veh(id); act(() => R.saveVehicle(v, { name: v.name, plate: v.plate, code: v.code, fuelCode: v.fuelCode, active: !(v.active !== false) })); },
+  repApply() { S.rf = { who: $('#rw').value, role: $('#rr').value, root: $('#rd').value, stat: $('#rs').value, from: $('#rf1').value, to: $('#rf2').value }; V.reports(); },
+  repClear() { S.rf = {}; V.reports(); },
+  xlsFiltered() { download(xlsx([['משימות', taskRows(repList())]]), 'משימות_' + stamp() + '.xlsx'); },
+  async xlsAll() { try { download(xlsx(await allSheets()), 'לוגיסטיקה_כל_המידע_' + stamp() + '.xlsx'); } catch (e) { say(heb(e)); } },
   mv(id, to) {
     const t = S.tasks.find(x => x.id === id);
+    if (t.vehicleId && ['done', 'pending_approval'].includes(to) && !t.fuel) {
+      const v = veh(t.vehicleId);
+      return dialog(`<h2>סיום נסיעה – דיווח דלק</h2>${v ? `<p class="m">${esc(vLabel(v))}</p>` : ''}<p><b>האם יש מעל חצי מיכל דלק?</b></p>
+        <label class="rad"><input type="radio" name="fuel" value="ok"> כן, יש מעל חצי מיכל</label><label class="rad"><input type="radio" name="fuel" value="refueled"> לא היה – תדלקתי</label>
+        <label class="rad" style="color:#EBC25E"><input type="radio" name="fuel" value="low"> חסר דלק ולא הצלחתי לתדלק</label>
+        <p class="m">אם חסר דלק, תיפתח אוטומטית משימת השלמת דלק למחר על אותו רכב. המנהל יכול להעביר אותה למבצע אחר.</p><button class="btn p" data-on="fuelGo|${id}|${to}">אישור וסיום</button>`);
+    }
     if (NEED_NOTE.includes(to)) {
       dialog(`<h2>נימוק (חובה)</h2><textarea id="note" rows="3"></textarea><button class="btn p" data-on="mvNote|${id}|${to}">אישור</button>`);
     } else act(() => R.move(t, to, ''), 'הסטטוס עודכן');
@@ -485,25 +769,31 @@ Object.assign(window, {
     const n = $('#note').value.trim(); if (!n) return say('נדרש נימוק');
     closeDlg(); act(() => R.move(S.tasks.find(x => x.id === id), to, n), 'הסטטוס עודכן');
   },
-  newTask() {
-    const d = dom($('#nd')?.value), title = $('#nt').value;
+  newTask(staffArg) {
+    const staff = staffArg === 'staff', d = dom($('#nd')?.value), title = $('#nt').value, v = $('#nv')?.value || null;
     if (!title.trim() || !d) return say('חסרים כותרת או תחום');
+    if (staff && !$('#na').value) return say('יש לבחור איש סגל');
+    if (isVehDom(d.id) && !v && S.vehicles.some(x => x.active)) return say('במשימת רכב יש לבחור רכב');
     const sd = dateVal('ndate'), st = timeVal('ntime'), dl = dlVal('ndl'), e = dlErr(sd, st, dl);
     if (e) return say(e);
     act(async () => {
-      await R.createTask({ title, description: $('#ndesc').value, domain: d, urgency: $('#nu').value, assigneeId: $('#na').value || null, requiresApproval: $('#nr').checked, startDate: sd, startTime: st, deadline: dl });
+      await R.createTask({ title, description: $('#ndesc').value, domain: d, urgency: $('#nu').value, assigneeId: $('#na').value || null, requiresApproval: $('#nr').checked, startDate: sd, startTime: st, deadline: dl, vehicleId: v, staffTask: staff });
       S.adding = false;
     }, sd ? 'המשימה תוכננה ל־' + fmtDay(sd) + (st ? ' ' + st : '') : 'המשימה נוצרה');
   },
   async openTask(id) {
-    const t = S.tasks.find(x => x.id === id), can = isStaff() && isOpen(t);
+    const t = S.tasks.find(x => x.id === id), can = canManage(t) && isOpen(t);
+    const who = t.staffTask ? staffPeople() : assignable(dom(t.domainId));
     const line = (k, v) => v ? `<p><span class="m">${k}:</span> ${esc(v)}</p>` : '';
     dialog(`<h2>${esc(t.title)}</h2>${tags(t)}${t.description ? `<p>${esc(t.description)}</p>` : ''}
-      ${line('תחום', dn(t.domainId))}${line('תאריך ביצוע', t.startDate ? startLabel(t) + ' · ' + dowOf(t.startDate) : 'מיידי')}${line('דד ליין', dlLabel(t))}${line('מבצע', un(t.assigneeId) || 'ללא')}
+      ${line('תחום', dn(t.domainId))}${line('תאריך ביצוע', t.startDate ? startLabel(t) + ' · ' + dowOf(t.startDate) : 'מיידי')}${line('דד ליין', dlLabel(t))}${line('מבצע', un(t.assigneeId) || 'ללא')}${t.staffTask ? line('סוג', 'משימת סגל · ניתנה על ידי ' + un(t.creatorId)) : ''}
+      ${vehInfo(veh(t.vehicleId))}${line('דיווח דלק', FUEL[t.fuel] || '')}${t.fuelFor ? '<p class="m">נפתחה אוטומטית אחרי דיווח על חוסר דלק.</p>' : ''}
       ${line('נוצרה', fmtTime(t.created) + (un(t.creatorId) ? ' · ' + un(t.creatorId) : ''))}${line('עודכנה', fmtTime(t.updated))}${line('נדרש אישור מנהל', t.requiresApproval ? 'כן' : '')}${line('נימוק אחרון', t.note)}
-      ${can ? `<hr style="border-color:var(--line)"><h2>עריכה</h2>${dateField('edate', t.startDate)}${timeField('etime', t.startTime)}${dlField('edl', t.deadline)}<label>דחיפות</label>${sel('eu', Object.entries(UR), t.urgency)}
-      <label>מבצע</label>${sel('ea', [['', 'ללא'], ...assignable(dom(t.domainId)).map(u => [u.id, u.name])], t.assigneeId || '')}<button class="btn p" data-on="saveTask|${t.id}">שמירת שינויים</button>` : ''}
+      ${can ? `<hr style="border-color:var(--line)"><h2>עריכה</h2>${dateField('edate', t.startDate)}${timeField('etime', t.startTime)}${dlField('edl', t.deadline)}${vehField('ev', t.domainId, t.vehicleId)}<label>דחיפות</label>${sel('eu', Object.entries(UR), t.urgency)}
+      <label>מבצע</label>${sel('ea', [['', 'ללא'], ...who.map(u => [u.id, u.name])], t.assigneeId || '')}<button class="btn p" data-on="saveTask|${t.id}">שמירת שינויים</button>` : ''}
+      <hr style="border-color:var(--line)"><h2>תמונות</h2><div id="files" class="files"><p class="m">טוען...</p></div><button class="btn" data-on="upStart|task|${t.id}">+ צירוף תמונה</button>
       <div id="hist"></div>`);
+    R.files(t).then(l => { const el = $('#files'); if (el) el.innerHTML = l.length ? l.map(f => `<img src="${esc(f.data)}" alt="${esc(f.name)}" title="${esc(un(f.by) + ' · ' + fmtTime(f.created) + ' · הוצהר כבלמ״ס')}" data-on="bigImg|${f.id}|${t.id}">`).join('') : '<p class="m">אין תמונות.</p>'; S._files = l; }).catch(() => { const el = $('#files'); if (el) el.innerHTML = ''; });
     if (isStaff()) {
       try {
         const h = (await getDocs(query(collection(db, 'audit'), where('entity', '==', 'task'), where('entityId', '==', id)))).docs.map(d => ({ ...d.data(), ts: ms(d.data().ts) })).sort((a, b) => a.ts - b.ts);
@@ -520,6 +810,8 @@ Object.assign(window, {
     if (dl !== t.deadline) ch.deadline = dl;
     if (a !== t.assigneeId) ch.assigneeId = a;
     if (u !== t.urgency) ch.urgency = u;
+    const v = $('#ev') ? ($('#ev').value || null) : t.vehicleId;
+    if (v !== t.vehicleId) ch.vehicleId = v;
     closeDlg(); if (Object.keys(ch).length) act(() => R.editTask(t, ch), 'המשימה עודכנה');
   },
   newIntake() {
@@ -529,19 +821,20 @@ Object.assign(window, {
   },
   apDlg(id) {
     const r = S.intake.find(x => x.id === id), d = dom(r.domainId);
-    dialog(`<h2>הפיכה למשימה</h2><b>${esc(r.title)}</b><label>דחיפות</label>${sel('au', Object.entries(UR), 'normal')}<label>מבצע</label>${sel('aa', [['', 'ללא'], ...assignable(d).map(u => [u.id, u.name])], '')}${dateField('adate', null)}${timeField('atime', null)}${dlField('adl', null)}<button class="btn p" data-on="apGo|${id}">אישור</button>`);
+    dialog(`<h2>הפיכה למשימה</h2><b>${esc(r.title)}</b><label>דחיפות</label>${sel('au', Object.entries(UR), 'normal')}<label>מבצע</label>${sel('aa', [['', 'ללא'], ...assignable(d).map(u => [u.id, u.name])], '')}${dateField('adate', null)}${timeField('atime', null)}${dlField('adl', null)}${vehField('av', r.domainId, null)}<button class="btn p" data-on="apGo|${id}">אישור</button>`);
   },
   apGo(id) {
     const r = S.intake.find(x => x.id === id), d = dom(r.domainId), u = $('#au').value, a = $('#aa').value || null, sd = dateVal('adate');
     const st = timeVal('atime'), dl = dlVal('adl'), e = dlErr(sd, st, dl);
     if (e) return say(e);
-    closeDlg(); if (d) act(() => R.approve(r, d, u, a, sd, st, dl), 'נוצרה משימה');
+    const v = $('#av')?.value || null;
+    closeDlg(); if (d) act(() => R.approve(r, d, u, a, sd, st, dl, v), 'נוצרה משימה');
   },
   rj(id) { dialog(`<h2>נימוק דחייה (חובה)</h2><textarea id="rn" rows="3"></textarea><button class="btn p" data-on="rjGo|${id}">דחייה</button>`); },
   rjGo(id) { const n = $('#rn').value.trim(); if (!n) return say('נדרש נימוק'); closeDlg(); act(() => R.reject(S.intake.find(x => x.id === id), n), 'הבקשה נדחתה'); },
   solDlg(uid) {
     const u = S.users.find(x => x.id === uid), l = S.tasks.filter(t => t.assigneeId === uid);
-    dialog(`<h2>${esc(u.name)}</h2>${l.length ? l.map(t => `<p><b>${esc(t.title)}</b><br>${tags(t)}</p>`).join('') : '<p class="m">אין משימות.</p>'}`);
+    dialog(`<div style="display:flex;gap:10px;align-items:center">${avatar(u, 48)}<div><h2 style="margin:0">${esc(u.name)}</h2><span class="m">${ROLES[u.role]}</span></div></div>${l.length ? l.map(t => `<p><b>${esc(t.title)}</b><br>${tags(t)}</p>`).join('') : '<p class="m">אין משימות.</p>'}`);
   },
   newUser() {
     const n = $('#xn').value, u = $('#xu').value, p = $('#xp').value;
