@@ -47,7 +47,20 @@ service cloud.firestore {
     function assigneeOk(d) {
       return d.assigneeId == null || (
         get(userPath(d.assigneeId)).data.active == true
-        && (isSuper() || get(userPath(d.assigneeId)).data.domainIds.hasAny(pathList(d))));
+        && (opt(d, 'staffTask') == true
+            // staff tasks: any active manager / super-admin, across domains
+            ? get(userPath(d.assigneeId)).data.role in ['superadmin', 'domain_manager']
+            : (isSuper() || get(userPath(d.assigneeId)).data.domainIds.hasAny(pathList(d)))));
+    }
+    function vehicleOk(v) { return v == null || (v is string && exists(/databases/$(db)/documents/vehicles/$(v))); }
+    function fuelOk(f) { return f == null || f in ['ok', 'refueled', 'low']; }
+    // who may manage a task: managers in scope, or the manager who gave a staff task
+    function canManage(r) { return inScope(r) || (isStaff() && opt(r, 'staffTask') == true && r.creatorId == request.auth.uid); }
+    function canRead(r) { return canManage(r) || (active() && (r.assigneeId == request.auth.uid || r.creatorId == request.auth.uid)); }
+    function taskKeys() {
+      return ['title', 'description', 'domainId', 'urgency', 'status', 'requiresApproval', 'creatorId', 'assigneeId',
+              'startDate', 'startTime', 'deadline', 'vehicleId', 'fuel', 'staffTask', 'fuelFor', 'note', 'intakeId',
+              'created', 'updated', 'lastAudit', 'p0', 'p1', 'p2', 'p3'];
     }
 
     // ---------- first-run setup ----------
@@ -70,8 +83,9 @@ service cloud.firestore {
     }
 
     // ---------- users ----------
+    function photoOk(p) { return p == null || (p is string && p.size() <= 200000 && p.matches('^data:image/jpeg;base64,.*')); }
     function validUser(d) {
-      return d.keys().hasOnly(['username', 'name', 'role', 'active', 'domainIds', 'created', 'lastAudit'])
+      return d.keys().hasOnly(['username', 'name', 'role', 'active', 'domainIds', 'created', 'lastAudit', 'photo', 'deleted'])
         && d.username is string && d.username.matches('^[a-z0-9._-]{3,32}$')
         && text(d.name, 80) && d.name.size() > 0
         && d.role in ['superadmin', 'domain_manager', 'soldier']
@@ -86,11 +100,20 @@ service cloud.firestore {
             && !exists(/databases/$(db)/documents/meta/setup)
             && existsAfter(/databases/$(db)/documents/meta/setup)));
       allow update: if isSuper()
-        && changed().hasOnly(['name', 'role', 'active', 'domainIds', 'lastAudit'])
+        && changed().hasOnly(['name', 'role', 'active', 'domainIds', 'lastAudit', 'photo', 'deleted'])
         && request.resource.data.role in ['superadmin', 'domain_manager', 'soldier']
         && request.resource.data.active is bool
         && request.resource.data.domainIds is list
+        && photoOk(opt(request.resource.data, 'photo'))
+        // "deleted" = removed from the app for good: never active again, never yourself
+        && (opt(request.resource.data, 'deleted') != true || request.resource.data.active == false)
+        && !(opt(resource.data, 'deleted') == true && opt(request.resource.data, 'deleted') != true)
         && !(uid == request.auth.uid && (request.resource.data.active != true || request.resource.data.role != 'superadmin'))
+        && audited(request.resource.data, 'user', uid);
+      // everyone may set his own profile photo
+      allow update: if active() && request.auth.uid == uid
+        && changed().hasOnly(['photo', 'lastAudit'])
+        && photoOk(request.resource.data.photo)
         && audited(request.resource.data, 'user', uid);
       allow delete: if false;
     }
@@ -119,18 +142,22 @@ service cloud.firestore {
       let s = resource.data.status;
       let to = request.resource.data.status;
       return active() && resource.data.assigneeId == request.auth.uid
-        && changed().hasOnly(['status', 'note', 'updated', 'lastAudit'])
+        && changed().hasOnly(['status', 'note', 'updated', 'lastAudit', 'fuel'])
         && request.resource.data.note == resource.data.note
-        && ((s in ['new', 'returned'] && to == 'in_progress')
-            || (s == 'in_progress' && to == (resource.data.requiresApproval ? 'pending_approval' : 'done')));
+        && fuelOk(opt(request.resource.data, 'fuel'))
+        && ((s in ['new', 'returned'] && to == 'in_progress' && !('fuel' in changed()))
+            || (s == 'in_progress' && to == (resource.data.requiresApproval ? 'pending_approval' : 'done')
+                // finishing a vehicle task requires the fuel report
+                && (opt(resource.data, 'vehicleId') == null || opt(request.resource.data, 'fuel') != null)));
     }
     function staffChange() {
       let n = request.resource.data;
       let s = resource.data.status;
       let to = n.status;
-      return inScope(resource.data)
+      return canManage(resource.data)
         && changed().hasOnly(['status', 'note', 'updated', 'lastAudit', 'title', 'description',
-                              'urgency', 'assigneeId', 'startDate', 'startTime', 'deadline', 'requiresApproval'])
+                              'urgency', 'assigneeId', 'startDate', 'startTime', 'deadline', 'requiresApproval',
+                              'vehicleId', 'fuel'])
         // edits other than status are allowed only while the task is open
         && (s in openStatuses() || changed().hasOnly(['status', 'note', 'updated', 'lastAudit']))
         && (to == s
@@ -140,14 +167,15 @@ service cloud.firestore {
         && text(n.title, 200) && n.title.size() > 0 && text(n.description, 4000)
         && n.urgency in urgencies() && n.requiresApproval is bool && okDate(n.startDate)
         && okTime(opt(n, 'startTime')) && okDeadline(opt(n, 'deadline'))
+        && vehicleOk(opt(n, 'vehicleId')) && fuelOk(opt(n, 'fuel'))
         && assigneeOk(n);
     }
     match /tasks/{id} {
-      allow read: if inScope(resource.data) || (active() && resource.data.assigneeId == request.auth.uid);
+      allow read: if canRead(resource.data);
       allow create: if isStaff()
-        && request.resource.data.keys().hasOnly(['title', 'description', 'domainId', 'urgency', 'status',
-             'requiresApproval', 'creatorId', 'assigneeId', 'startDate', 'startTime', 'deadline', 'note', 'intakeId', 'created',
-             'updated', 'lastAudit', 'p0', 'p1', 'p2', 'p3'])
+        && request.resource.data.keys().hasOnly(taskKeys())
+        && vehicleOk(opt(request.resource.data, 'vehicleId')) && opt(request.resource.data, 'fuel') == null
+        && opt(request.resource.data, 'staffTask') in [null, true, false]
         && request.resource.data.creatorId == request.auth.uid
         && request.resource.data.status == 'new'
         && text(request.resource.data.title, 200) && request.resource.data.title.size() > 0
@@ -160,9 +188,54 @@ service cloud.firestore {
         && pathOk(request.resource.data) && inScope(request.resource.data)
         && assigneeOk(request.resource.data)
         && audited(request.resource.data, 'task', id);
+      // automatic "refuel" task, opened by the driver himself when he reports missing fuel
+      allow create: if active()
+        && request.resource.data.keys().hasOnly(taskKeys())
+        && id == 'fuel_' + request.resource.data.fuelFor
+        && getAfter(/databases/$(db)/documents/tasks/$(request.resource.data.fuelFor)).data.fuel == 'low'
+        && getAfter(/databases/$(db)/documents/tasks/$(request.resource.data.fuelFor)).data.assigneeId == request.auth.uid
+        && getAfter(/databases/$(db)/documents/tasks/$(request.resource.data.fuelFor)).data.domainId == request.resource.data.domainId
+        && getAfter(/databases/$(db)/documents/tasks/$(request.resource.data.fuelFor)).data.vehicleId == request.resource.data.vehicleId
+        && request.resource.data.creatorId == request.auth.uid && request.resource.data.assigneeId == request.auth.uid
+        && request.resource.data.status == 'new' && opt(request.resource.data, 'staffTask') != true
+        && opt(request.resource.data, 'fuel') == null && request.resource.data.requiresApproval == false
+        && text(request.resource.data.title, 200) && text(request.resource.data.description, 4000)
+        && request.resource.data.urgency in urgencies() && okDate(request.resource.data.startDate)
+        && okTime(opt(request.resource.data, 'startTime')) && opt(request.resource.data, 'deadline') == null
+        && request.resource.data.created == request.time && request.resource.data.updated == request.time
+        && pathOk(request.resource.data)
+        && audited(request.resource.data, 'task', id);
       allow update: if request.resource.data.updated == request.time
         && audited(request.resource.data, 'task', id)
         && (soldierMove() || staffChange());
+      allow delete: if false;
+
+      // photos attached to a task (stored inline, compressed). Each upload carries the
+      // uploader's declaration that the material is unclassified.
+      match /files/{fid} {
+        allow read: if canRead(get(/databases/$(db)/documents/tasks/$(id)).data);
+        allow create: if canRead(get(/databases/$(db)/documents/tasks/$(id)).data)
+          && request.resource.data.keys().hasOnly(['name', 'mime', 'data', 'by', 'created', 'declared', 'lastAudit'])
+          && request.resource.data.by == request.auth.uid
+          && request.resource.data.declared == true
+          && request.resource.data.mime == 'image/jpeg'
+          && request.resource.data.data is string && request.resource.data.data.size() <= 900000
+          && text(request.resource.data.name, 200)
+          && request.resource.data.created == request.time
+          && audited(request.resource.data, 'task', id);
+        allow update, delete: if false;
+      }
+    }
+
+    // ---------- vehicles (super-admin) ----------
+    match /vehicles/{id} {
+      allow read: if active();
+      allow create, update: if isSuper()
+        && request.resource.data.keys().hasOnly(['name', 'plate', 'code', 'fuelCode', 'active', 'lastAudit'])
+        && text(request.resource.data.name, 80) && request.resource.data.name.size() > 0
+        && text(request.resource.data.plate, 30) && text(request.resource.data.code, 30)
+        && text(request.resource.data.fuelCode, 30) && request.resource.data.active is bool
+        && audited(request.resource.data, 'vehicle', id);
       allow delete: if false;
     }
 

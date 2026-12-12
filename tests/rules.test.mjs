@@ -265,3 +265,73 @@ test('a manager cannot replace accounts', async () => {
   await assertFails(audited('mgr', 'user', 'users/x9', { username: 'x9', name: 'x', role: 'soldier', active: true, domainIds: ['d1a'], created: serverTimestamp() }, 'set'));
   await assertFails(audited('mgr', 'user', 'users/sol1', { active: false }));
 });
+
+// ---------- delete user, photos ----------
+test('super-admin deletes a user (kept for history, can never come back); not himself', async () => {
+  await assertSucceeds(audited('admin', 'user', 'users/sol1', { active: false, deleted: true }));
+  await assertFails(audited('admin', 'user', 'users/sol1', { active: true }));
+  await assertFails(audited('admin', 'user', 'users/sol2', { deleted: true }));          // still active
+  await assertFails(audited('admin', 'user', 'users/admin', { active: false, deleted: true }));
+  await assertFails(audited('mgr', 'user', 'users/sol1', { active: false, deleted: true }));
+});
+test('everyone sets only his own profile photo, small JPEG only', async () => {
+  const jpg = 'data:image/jpeg;base64,' + 'A'.repeat(1000);
+  await assertSucceeds(audited('sol1', 'user', 'users/sol1', { photo: jpg }));
+  await assertFails(audited('sol1', 'user', 'users/sol2', { photo: jpg }));
+  await assertFails(audited('sol1', 'user', 'users/sol1', { photo: jpg, role: 'superadmin' }));
+  await assertFails(audited('sol1', 'user', 'users/sol1', { photo: 'data:text/html;base64,AAAA' }));
+  await assertFails(audited('sol1', 'user', 'users/sol1', { photo: 'data:image/jpeg;base64,' + 'A'.repeat(210000) }));
+  await assertSucceeds(audited('admin', 'user', 'users/sol2', { photo: jpg }));
+});
+
+// ---------- staff tasks ----------
+test('manager gives a staff task to a manager of another domain; soldiers cannot get staff tasks', async () => {
+  await assertSucceeds(audited('mgr', 'task', 'tasks/s1', newTask('d1', 'mgr2', { staffTask: true }), 'set'));
+  await assertFails(audited('mgr', 'task', 'tasks/s2', newTask('d1', 'sol1', { staffTask: true }), 'set'));
+  // the receiving manager sees and works it, the giver manages it
+  await assertSucceeds(getDoc(doc(as('mgr2'), 'tasks/s1')));
+  await assertSucceeds(audited('mgr2', 'task', 'tasks/s1', { status: 'in_progress', updated: serverTimestamp() }));
+  await assertSucceeds(audited('mgr', 'task', 'tasks/s1', { urgency: 'high', updated: serverTimestamp() }));
+  await assertFails(getDoc(doc(as('sol2'), 'tasks/s1')));
+});
+
+// ---------- vehicles and fuel ----------
+test('only the super-admin manages vehicles; everyone active can read them', async () => {
+  const v = { name: 'טויוטה', plate: '12-345-67', code: 'A1', fuelCode: '9911', active: true };
+  await assertSucceeds(audited('admin', 'vehicle', 'vehicles/v1', v, 'set'));
+  await assertFails(audited('mgr', 'vehicle', 'vehicles/v2', v, 'set'));
+  await assertSucceeds(getDoc(doc(as('sol1'), 'vehicles/v1')));
+  await assertFails(getDoc(doc(as('gone'), 'vehicles/v1')));
+});
+test('driver must report fuel when finishing a vehicle task, and may open the refuel task', async () => {
+  await env.withSecurityRulesDisabled(async ctx => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'vehicles/v1'), { name: 'v', plate: '1', code: '1', fuelCode: '1', active: true });
+    await updateDoc(doc(db, 'tasks/t1'), { status: 'in_progress', vehicleId: 'v1' });
+  });
+  await assertFails(audited('sol1', 'task', 'tasks/t1', { status: 'done', updated: serverTimestamp() }));
+  await assertFails(audited('sol1', 'task', 'tasks/t1', { status: 'done', fuel: 'empty', updated: serverTimestamp() }));
+  const db = as('sol1'), b = writeBatch(db);
+  const a1 = auditOf(db, b, 'sol1', 'task', 't1');
+  b.update(doc(db, 'tasks/t1'), { status: 'done', fuel: 'low', updated: serverTimestamp(), lastAudit: a1 });
+  const a2 = auditOf(db, b, 'sol1', 'task', 'fuel_t1');
+  b.set(doc(db, 'tasks/fuel_t1'), { ...newTask('d1a', 'sol1', { creatorId: 'sol1', vehicleId: 'v1', fuelFor: 't1', startDate: '2027-01-02', urgency: 'high' }), lastAudit: a2 });
+  await assertSucceeds(b.commit());
+  // a soldier cannot open other tasks, nor a refuel task without reporting low fuel
+  await assertFails(audited('sol1', 'task', 'tasks/fuel_t3', newTask('d1a', 'sol1', { creatorId: 'sol1', vehicleId: 'v1', fuelFor: 't3' }), 'set'));
+  await assertFails(audited('sol1', 'task', 'tasks/x1', newTask('d1a', 'sol1', { creatorId: 'sol1', vehicleId: 'v1', fuelFor: 't1' }), 'set'));
+});
+
+// ---------- task photos ----------
+test('task photos: assignee and managers upload with the unclassified declaration; outsiders cannot', async () => {
+  const f = (by, extra = {}) => ({ name: 'p.jpg', mime: 'image/jpeg', data: 'data:image/jpeg;base64,AAAA', by, created: serverTimestamp(), declared: true, ...extra });
+  const up = async (uid, data, fid) => { const db = as(uid), b = writeBatch(db); const a = auditOf(db, b, uid, 'task', 't1'); b.set(doc(db, 'tasks/t1/files/' + fid), { ...data, lastAudit: a }); return b.commit(); };
+  await assertSucceeds(up('sol1', f('sol1'), 'f2'));
+  await assertSucceeds(up('mgr', f('mgr'), 'f3'));
+  await assertFails(up('sol2', f('sol2'), 'f4'));
+  await assertFails(up('sol1', f('sol1', { declared: false }), 'f5'));
+  await assertFails(up('sol1', f('sol1', { mime: 'application/pdf' }), 'f6'));
+  await assertSucceeds(getDocs(collection(as('sol1'), 'tasks/t1/files')));
+  await assertFails(getDocs(collection(as('sol2'), 'tasks/t1/files')));
+  await assertFails(deleteDoc(doc(as('admin'), 'tasks/t1/files/f2')));
+});
